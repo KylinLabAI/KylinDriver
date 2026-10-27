@@ -44,6 +44,7 @@ On Windows the junctions point at
 | [`engineering/module/build-packaging.md`](engineering/module/build-packaging.md) | Build, packaging, binary delivery |
 | [`engineering/ui_design.md`](engineering/ui_design.md) | Chooser panel and `StorageStatusCard` UX |
 | [`engineering/tech_design.md`](engineering/tech_design.md) | Detailed design: DDL, C ABI, sequences, state machines |
+| [`engineering/plan.md`](engineering/plan.md) | Dependency-ordered implementation plan (47 tasks, phases 0–6, slug map) |
 | [`engineering/ta_solution.md`](engineering/ta_solution.md) | Test-automation strategy |
 | [`engineering/ta_plan.md`](engineering/ta_plan.md) | Per-feature E2E test plan |
 | [`production/Introduce.md`](production/Introduce.md) | Product introduction |
@@ -59,6 +60,7 @@ If the local junctions are unavailable, read the same documents from Gitee:
 
 | Task type | Docs to read |
 |-----------|--------------|
+| Implementation task | `plan.md` (task ID + dependencies) → the module doc it names |
 | New feature | `requirement.md` → `tech_design.md` (relevant module) → `ui_design.md` (if UI-facing) |
 | C ABI / core change | `tech_design.md` §C ABI → `module/ffi-adapter.md` → `module/storage-api.md` |
 | Connector change | `module/<connector>.md` → `tech_design.md` (provider trait, retry/idempotency) |
