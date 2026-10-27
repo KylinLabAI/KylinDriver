@@ -1,0 +1,67 @@
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+*.local
+
+# Docs symlink (machine-specific absolute path)
+docs/engineering
+docs/production
+
+# Build output (single artifact root, created by scripts/build.py)
+/build/
+
+# Pulled binary artifacts (kyart install; never committed)
+/vendor/
+
+# Rust
+target/
+*.rs.bk
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node.js / TypeScript
+node_modules/
+.next/
+out/
+coverage/
+*.tsbuildinfo
+
+# Dart / Flutter
+.dart_tool/
+*.apk
+*.ipa
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+
+# Swift
+.build/
+DerivedData/
+*.xcuserstate
+*.xcworkspace/xcuserdata/
+
+# Java / Kotlin
+.gradle/
+*.class
+local.properties
+
+# Go
+/bin/
+*.exe
+*.test
