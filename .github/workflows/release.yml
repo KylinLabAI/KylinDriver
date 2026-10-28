@@ -98,11 +98,13 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF#refs/tags/}"
           notes="KylinDriver $tag — see the release notes in the tag message and docs/references.md."
-          files=$(find artifacts -type f | sort)
+          files=$(find artifacts -name '*.tar.gz' | sort)
           gh release create "$tag" $files --title "KylinDriver $tag" --notes "$notes"
 
       # Gitee is the primary remote for this repo; the tag and the packaged
-      # files are mirrored so both hosts stay identical.
+      # files are mirrored so both hosts stay identical. GITEE_REMOTE is a full
+      # authenticated push URL stored as a repository secret, e.g.
+      # https://<user>:<token>@gitee.com/KylinLab/KylinDriver.git
       - name: Mirror the tag to Gitee
         env:
           GITEE_REMOTE: ${{ secrets.GITEE_REMOTE }}
