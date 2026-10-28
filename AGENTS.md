@@ -154,11 +154,32 @@ All cross-cutting logic lives in `core/`. Do NOT reinvent it in a wrapper.
 
 ## Unified Build
 
-N/A — no build entry yet; app-release-build-script-creator fills this when scripts/build.py is added.
+`python scripts/build.py {build|test|package|publish}` is the single entry point
+(`scripts/README.md`). It is stdlib-only Python 3.11+; `test` gates `package`,
+and all output lands under `build/` (gitignored).
+
+- `build` — `cargo build --release` plus the cbindgen header; fails on a tracked
+  handwritten `*.h`/`*.hpp` (the header is generated).
+- `test` — `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`,
+  shared case-list validation, and the Python wrapper E2E suite.
+- `package` — `build/<os-arch>/` with the library, header, `LICENSE`,
+  `kylindriver.json`, and `SHA256SUMS`.
+- `publish` — stages a deterministic tarball plus a `kylinartifacts.json`
+  fragment; the release workflow owns the upload.
+
+CI runs exactly `python scripts/build.py package` on ubuntu-22.04, macos-14, and
+windows-2022 (`.github/workflows/ci.yml`). Never hand-run `cargo` in CI.
 
 ## SDK / Tool Detection & Install
 
-- Required: Rust `stable` (from `rust-toolchain.toml`). Wrapper toolchains only for the wrapper you touch: Flutter 3.47.x/Dart 3, Swift 5.9+, JDK 17+, Node.js 20 LTS, Python 3.11+, Go 1.27+. The core needs no external CLI at runtime.
-- Detect before build: `rustc --version` (must resolve to the stable channel). No preflight script exists yet.
-- Install: Rust via `rustup`; hand installs go to `~/dev-tools/<tool>-<version>` (one canonical version per tool, `dev-tools-policy` skill). This repo publishes Kylin artifacts; it does not consume a Kylin SDK binary.
-- Installed artifacts stay under `build/` and `vendor/` (both gitignored) — never commit them.
+- Required: Rust `stable` (from `rust-toolchain.toml`) and Python 3.11+.
+  Wrapper toolchains only for the wrapper you touch: Flutter 3.47.x/Dart 3,
+  Swift 5.9+, JDK 17+, Node.js 20 LTS, Go 1.27+. The core needs no external CLI
+  at runtime.
+- `scripts/build.py build` preflights `cargo --version` and `rustc --version`
+  before compiling; there is no separate install script.
+- Install: Rust via `rustup`; hand installs go to `~/dev-tools/<tool>-<version>`
+  (one canonical version per tool, `dev-tools-policy` skill). This repo
+  publishes Kylin artifacts; it does not consume a Kylin SDK binary.
+- Installed artifacts stay under `build/` and `vendor/` (both gitignored) —
+  never commit them.

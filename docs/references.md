@@ -45,6 +45,9 @@ On Windows the junctions point at
 | [`engineering/ui_design.md`](engineering/ui_design.md) | Chooser panel and `StorageStatusCard` UX |
 | [`engineering/tech_design.md`](engineering/tech_design.md) | Detailed design: DDL, C ABI, sequences, state machines |
 | [`engineering/plan.md`](engineering/plan.md) | Dependency-ordered implementation plan (47 tasks, phases 0–6, slug map) |
+| [`engineering/quickstart.md`](engineering/quickstart.md) | Developer quick start: build, Python binding, C example, troubleshooting |
+| [`engineering/providers/webdav.md`](engineering/providers/webdav.md) | WebDAV setup: endpoints, app passwords, limits, error codes |
+| [`engineering/providers/google-drive.md`](engineering/providers/google-drive.md) | Google Drive OAuth client setup and PKCE flow |
 | [`engineering/ta_solution.md`](engineering/ta_solution.md) | Test-automation strategy |
 | [`engineering/ta_plan.md`](engineering/ta_plan.md) | Per-feature E2E test plan |
 | [`production/Introduce.md`](production/Introduce.md) | Product introduction |
