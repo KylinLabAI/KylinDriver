@@ -3,14 +3,17 @@
 
 Every build operation goes through this file: ``build`` compiles the Rust core
 and regenerates the C header, ``test`` runs the format/lint/test/case-list
-gates, ``package`` emits ``build/<os-arch>/``, and ``publish`` stages a
-KylinArtifacts manifest fragment for the release workflow.
+gates, ``e2e`` runs the QA end-to-end suite against the *packaged* artifact,
+``package`` emits ``build/<os-arch>/``, ``publish`` stages a KylinArtifacts
+manifest fragment for the release workflow, and ``clean`` removes build output.
 
 The script is stdlib-only (Python 3.11+) and never writes outside ``build/``.
 
 Usage:
     python scripts/build.py build   [--debug] [--target os-arch]
     python scripts/build.py test    [--skip-wrappers]
+    python scripts/build.py e2e    [--skip-packaged-check]
+    python scripts/build.py clean  [target ...]
     python scripts/build.py package [--skip-tests] [--debug]
     python scripts/build.py publish --version v0.1.0-rc1
 """
@@ -36,6 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 HEADER = BUILD / "include" / "kylindriver.h"
 CASE_LIST = ROOT / "test" / "case_lists" / "core.json"
+E2E_TESTS = ROOT / "test" / "e2e"
 PY_WRAPPER = ROOT / "wrappers" / "python"
 PY_TESTS = PY_WRAPPER / "tests"
 FFI_PY = PY_WRAPPER / "kylindriver" / "_ffi.py"
@@ -313,6 +317,53 @@ def test(skip_wrappers: bool = False, debug: bool = False) -> None:
     python_wrapper_tests()
 
 
+def e2e(skip_packaged_check: bool = False) -> None:
+    """Run the QA end-to-end suite against the packaged artifact.
+
+    The E2E cases (Stage J, sourced from `ta_plan.md`) must exercise the
+    artifact a consumer installs, never a build-tree binary — so this command
+    first asserts `build/<os-arch>/` exists (a package step must have run),
+    and the suite verifies the loaded library resolves inside it.
+    """
+    if not E2E_TESTS.is_dir():
+        raise BuildError(f"missing E2E suite: {E2E_TESTS}")
+    if sys.version_info < (3, 11):
+        raise BuildError("the E2E suite requires Python 3.11+")
+    slug = host_platform()
+    packaged = BUILD / slug / library_name(slug)
+    if not packaged.is_file() and not skip_packaged_check:
+        raise BuildError(
+            f"no packaged artifact at {packaged}; run "
+            "`python scripts/build.py package` first (E2E never trusts a build-tree binary)"
+        )
+    env = {
+        "KYLINDRIVER_CRED_STORE": "memory",
+        "KYLINDRIVER_LIBRARY": str(packaged),
+        "PYTHONIOENCODING": "utf-8",
+    }
+    run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(E2E_TESTS), "-v"],
+        env=env,
+    )
+
+
+def clean(targets: list[str] | None = None) -> None:
+    """Remove build output (targeted by os-arch slug, or everything)."""
+    host = host_platform()
+    slugs = targets or [host]
+    for slug in slugs:
+        directory = BUILD / slug
+        if directory.is_dir():
+            shutil.rmtree(directory)
+            print(f"removed {directory}")
+        else:
+            print(f"nothing to remove at {directory}")
+    if BUILD.is_dir() and not any(BUILD.iterdir()):
+        BUILD.rmdir()
+        print(f"removed empty {BUILD}")
+    print("note: build/include/<header> is cargo-managed; run `build` to regenerate it")
+
+
 def package(debug: bool = False, skip_tests: bool = False) -> Path:
     if not skip_tests:
         test(debug=debug)
@@ -463,6 +514,18 @@ def main(argv: list[str] | None = None) -> int:
         "--skip-wrappers", action="store_true", help="skip language wrapper tests"
     )
 
+    e2e_cmd = sub.add_parser("e2e", help="run the QA end-to-end suite (packaged artifact)")
+    e2e_cmd.add_argument(
+        "--skip-packaged-check",
+        action="store_true",
+        help="do not require build/<os-arch>/ to exist first",
+    )
+
+    clean_cmd = sub.add_parser("clean", help="remove build output")
+    clean_cmd.add_argument(
+        "targets", nargs="*", help="os-arch slugs to clean (default: this host)"
+    )
+
     package_cmd = sub.add_parser("package", help="emit build/<os-arch>/")
     package_cmd.add_argument("--debug", action="store_true", help="debug profile")
     package_cmd.add_argument(
@@ -478,6 +541,10 @@ def main(argv: list[str] | None = None) -> int:
             build(debug=args.debug, target=args.target)
         elif args.command == "test":
             test(skip_wrappers=args.skip_wrappers)
+        elif args.command == "e2e":
+            e2e(skip_packaged_check=args.skip_packaged_check)
+        elif args.command == "clean":
+            clean(args.targets)
         elif args.command == "package":
             package(debug=args.debug, skip_tests=args.skip_tests)
         elif args.command == "publish":

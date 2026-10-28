@@ -1,10 +1,22 @@
+# Internal test environment (Stage J / TASK-024).
+#
+# Triggers ONLY on pre-release tags `vX.Y.Z-rcN` — tag-only to save build
+# minutes (no branch push, no pull_request). Every job is guarded by
+# `contains(github.ref_name, '-rc')` so a manual dispatch off a branch is a
+# no-op. The official release workflow (`release.yml`) matches `v*` with the
+# `!v*-rc*` negative pattern, so the two globs are mutually exclusive and a
+# `-rcN` tag can never start an official release.
+#
+# This pipeline is the source of the TEST packages QA runs E2E against
+# (ta_plan.md "Test package"): it publishes to the KylinArtifacts pre-release
+# channel only — never a product Release repo, never a GitHub prerelease,
+# never a Gitee mirror — and then removes this run's own artifacts on success.
+
 name: ci
 
 on:
   push:
-    branches: [master]
-  pull_request:
-  workflow_dispatch:
+    tags: ["v*-rc*"]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -13,6 +25,7 @@ concurrency:
 jobs:
   test:
     name: test (${{ matrix.os }})
+    if: contains(github.ref_name, '-rc')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -37,15 +50,52 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libdbus-1-dev pkg-config
 
-      # One command for every OS: fmt, clippy, cargo test, case lists, Python
-      # wrapper E2E, then build/<os-arch>/ packaging. Keep this identical to
-      # scripts/build.py — never add a bare cargo/npm/flutter step here.
+      # One command for every OS: fmt, clippy, cargo test, wrapper E2E and the
+      # packaging of build/<os-arch>/. Never add a bare cargo/python step here —
+      # scripts/build.py is the single entry point.
       - name: Build, test, package
         run: python scripts/build.py package
 
-      - uses: actions/upload-artifact@v4
+      # QA-owned E2E against the packed artifact produced one step above.
+      - name: QA end-to-end suite
+        run: python scripts/build.py e2e
+
+      - name: Stage the pre-release tarball
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python scripts/build.py publish --version "$TAG"
+
+      # Test package -> KylinArtifacts pre-release channel (+SHA256 inside the
+      # tool). KYLINARTIFACTS must carry a GitHub token with repo scope.
+      - name: Publish test package to KylinArtifacts
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.KYLINARTIFACTS }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://gitee.com/KylinLab/KylinArtifacts.git "$RUNNER_TEMP/KylinArtifacts"
+          tag="${{ github.ref_name }}"
+          version="${tag#v}"
+          slug=""
+          case "$RUNNER_OS" in
+            Linux) slug="linux-x64" ;;
+            macOS) slug="darwin-arm64" ;;
+            Windows) slug="windows-x64" ;;
+          esac
+          python "$RUNNER_TEMP/KylinArtifacts/scripts/kyart.py" publish \
+            --product kylindriver \
+            --version "$version" \
+            --platform "$slug" \
+            --file "build/release/kylindriver-v${version}-${slug}.tar.gz"
+
+      # Nothing of this run survives: the published package lives in the
+      # central store, so upload only when something failed for debugging.
+      - name: Upload artifacts for debugging
+        if: failure()
+        uses: actions/upload-artifact@v4
         with:
           name: kylindriver-${{ matrix.os }}
           path: build/
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 7

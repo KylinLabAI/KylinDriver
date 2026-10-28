@@ -1,0 +1,113 @@
+# Official release environment (Stage K execution path).
+#
+# Reacts to `v*` tags with the mandatory `!v*-rc*` negative pattern inside the
+# same tags list — GitHub rejects `tags:` + `tags-ignore:` on one push event,
+# and a plain `v*` workflow without the exclusion would also fire for
+# pre-release `-rcN` tags and publish them as official releases.
+#
+# `ci.yml` owns the pre-release (`v*-rc*`) test packages and the KylinArtifacts
+# pre-release channel; this workflow is NOT a source of test packages.
+
+name: release
+
+on:
+  push:
+    tags: ["v*", "!v*-rc*"]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            slug: linux-x64
+          - os: macos-14
+            slug: darwin-arm64
+          - os: windows-2022
+            slug: windows-x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: Build, test, package
+        run: python scripts/build.py package
+
+      - name: QA end-to-end suite
+        run: python scripts/build.py e2e
+
+      - name: Stage the release tarball
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python scripts/build.py publish --version "$TAG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kylindriver-${{ matrix.slug }}
+          path: build/${{ matrix.slug }}/
+          if-no-files-found: error
+
+      # The deterministic tarball is the release asset; the exploded package
+      # tree above is for inspection.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kylindriver-tarball-${{ matrix.slug }}
+          path: build/release/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub release + Gitee mirror
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish the GitHub release with all platform packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          notes="KylinDriver $tag — see the release notes in the tag message and docs/references.md."
+          files=$(find artifacts -type f | sort)
+          gh release create "$tag" $files --title "KylinDriver $tag" --notes "$notes"
+
+      # Gitee is the primary remote for this repo; the tag and the packaged
+      # files are mirrored so both hosts stay identical.
+      - name: Mirror the tag to Gitee
+        env:
+          GITEE_REMOTE: ${{ secrets.GITEE_REMOTE }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          git remote add gitee "$GITEE_REMOTE"
+          git push gitee "refs/tags/$tag"

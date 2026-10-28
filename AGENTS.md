@@ -132,7 +132,7 @@ gitignored and never commit them.
 
 - **One compute layer** — connectors, chunking, LWW, crypto, and the offline queue live in the Rust kernel; wrappers are zero-compute and `core/` builds without any wrapper installed.
 - **`build/` is the single artifact root** (gitignored). Do not scatter output in source dirs or add a second `dist/`, `out/`, or `target/` root.
-- **`test/` is centralized** — core under `test/core/`, wrapper conformance under `test/wrappers/`, shared cases under `test/case_lists/`.
+- **`test/` is centralized** — core under `test/core/`, wrapper conformance under `test/wrappers/`, shared cases under `test/case_lists/`, QA end-to-end under `test/e2e/` (run with `python scripts/build.py e2e`, always against the packaged artifact).
 - **`docs/` is a pointer only** (no standalone `.md` except `docs/references.md`), and the generated tree MUST NOT be reorganized, renamed, or flattened. No duplicate `common/`, `shared/`, or `lib/`; new shared behavior goes in `core/`, not in a wrapper.
 
 ## Core Modules

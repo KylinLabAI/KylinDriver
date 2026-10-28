@@ -3,14 +3,15 @@
 Build, test, package, and publish tooling for the SDK.
 
 `scripts/build.py` is the **single entrypoint** for every build operation
-(`build` / `test` / `package` / `publish`) and the only command CI invokes.
+(`build` / `test` / `e2e` / `clean` / `package` / `publish`) and the only command
+CI invokes.
 
 Rules:
 
 - Run it from the repo root; do not hand-run `cargo`, `flutter`, `npm`, or any
   other language toolchain per directory.
-- Its `build` / `test` / `package` / `publish` steps MUST stay byte-identical to
-  the CI workflow's steps (same flags, same matrix).
+- Its `build` / `test` / `e2e` / `package` / `publish` steps MUST stay
+  byte-identical to the CI workflow's steps (same flags, same matrix).
 - All output lands under `build/` (gitignored). Never commit build artifacts.
 
 ## Commands
@@ -18,6 +19,8 @@ Rules:
 ```bash
 python scripts/build.py build            # cargo build --release + cbindgen header
 python scripts/build.py test             # fmt + clippy + cargo test + case lists + wrappers
+python scripts/build.py e2e              # QA E2E suite against build/<os-arch>/
+python scripts/build.py clean [slug...]  # remove build output (default: this host)
 python scripts/build.py package          # test, then build/<os-arch>/
 python scripts/build.py publish --version v0.1.0-rc1
 ```
@@ -26,6 +29,26 @@ python scripts/build.py publish --version v0.1.0-rc1
 is a release artifact; pass `--debug` for a fast local build. `package` runs the
 full test gate first — `--skip-tests` exists only for local iteration and CI
 must never use it.
+
+`e2e` runs the Stage J quality gate (`test/e2e/`, cases sourced from
+`ta_plan.md`) against the **packaged** artifact: it requires `build/<os-arch>/`
+to exist and pins `KYLINDRIVER_LIBRARY` to it, so a build-tree binary can never
+pass as a test package. `clean` removes packaged output for one or more
+`<os-arch>` slugs (or the host's own); `build` regenerates the cbindgen header
+afterwards.
+
+## CI/CD matrix (`.github/workflows/`)
+
+| Workflow | Trigger | Does |
+|----------|---------|------|
+| `ci.yml` | tag `v*-rc*` only (every job guarded by `contains(github.ref_name, '-rc')`) | three-OS `package` + `e2e`, stages the tarball, publishes the **test package** to the KylinArtifacts pre-release channel, then drops this run's artifacts |
+| `release.yml` | tag `v*` **with** `!v*-rc*` (official releases only) | three-OS `package` + `e2e`, GitHub Release with all platform packages, mirrors the tag to Gitee |
+| `cleanup.yml` | daily schedule | prunes this repo's expired run artifacts and caches |
+
+The two tag globs are mutually exclusive: a `-rcN` tag can never start an
+official release, and an official tag is never a test package. Uploading a
+published artifact is `kyart publish` from KylinArtifacts; `build.py` never
+pushes binaries by itself.
 
 ## Artifact tree
 
