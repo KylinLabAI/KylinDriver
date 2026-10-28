@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kylindriver"
+version = "0.1.0"
+description = "Python ctypes binding for the KylinDriver BYOS client storage SDK"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "KylinLab" }]
+keywords = ["byos", "storage", "webdav", "local-first", "sdk"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+]
+
+[project.urls]
+Homepage = "https://gitee.com/KylinLab/KylinDriver"
+
+[tool.setuptools]
+packages = ["kylindriver"]
