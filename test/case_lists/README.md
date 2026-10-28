@@ -1,0 +1,39 @@
+# test/case_lists/
+
+Shared, language-agnostic golden cases. Every wrapper runs `core.json` against
+an empty provider root and must return byte-identical values, equal hashes, and
+the same list ordering (tech_design.md §3.11, TASK-407/TASK-505).
+
+## Format
+
+```json
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "XLANG-PUT-1",
+      "op": "put",
+      "path": "notes/hello.txt",
+      "payload_utf8": "hello KylinDriver\n",
+      "size": 18,
+      "sha256": "…"
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `id` | Unique case name; quote it in failure output |
+| `op` | `put`, `get`, `list`, or `delete` |
+| `path` | Logical path (`""` means the provider root for `list`) |
+| `payload_utf8` / `payload_base64` | Exactly one, for `put` |
+| `size` | Expected payload byte length |
+| `sha256` | Expected content hash for `put` / `get` |
+| `expected_paths` | Exact ordered path list for `list` |
+| `expect_error` | A `KD_E_*` code; the op must fail with it |
+
+Cases run in file order. A runner must stop on the first mismatch and report the
+case `id`. `python scripts/build.py test` validates the corpus itself (schema,
+hashes, unique ids, error-code parity with the generated header and the Python
+binding).

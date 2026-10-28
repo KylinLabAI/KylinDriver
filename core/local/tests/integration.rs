@@ -1,0 +1,865 @@
+//! End-to-end tests through the public Rust API, the connector trait, and the C ABI.
+//!
+//! These cover the behaviours that unit tests cannot: a real HTTP WebDAV round
+//! trip, local-first reads while offline, durable retry, LWW conflict
+//! resolution, vault sealing at the remote boundary, client isolation, and the
+//! two-call FFI buffer protocol.
+
+mod common;
+
+use common::{FakeDav, MemoryConnector};
+use kylindriver::api::{ClientConfig, ConnectRequest, StorageClient};
+use kylindriver::connector::webdav::WebDavConnector;
+use kylindriver::connector::Connector;
+use kylindriver::cred::{load_json, store_json, CredStore, MemoryCredStore, OAuthCredential};
+use kylindriver::error::{KdCode, KdError, KD_E_BUFFER_TOO_SMALL, KD_E_INVALID_ARG, KD_OK};
+use kylindriver::logger::NullLogger;
+use kylindriver::meta::{MetaStore, SqliteStore};
+use kylindriver::model::{
+    now_ms, ChunkSession, Page, ProbeInfo, ProviderConfig, QueueItem, Record, RemoteEntry, OP_PUT,
+    STATE_CLEAN,
+};
+use kylindriver::sync::{StatusHub, SyncEngine, SyncPolicy};
+use std::ffi::CString;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+fn test_client(dir: &Path) -> Arc<StorageClient> {
+    let mut config = ClientConfig::new(dir.to_string_lossy().to_string());
+    // Request-driven only: tests call flush_all explicitly.
+    config.interval_ms = 0;
+    config.cred_store = Some(Arc::new(MemoryCredStore::new()));
+    config.logger = Some(Arc::new(NullLogger));
+    StorageClient::new(config).expect("create client")
+}
+
+fn add_provider(client: &StorageClient, id: &str, kind: &str) {
+    client
+        .meta()
+        .upsert_provider(&ProviderConfig::new(id, kind, "Test", "test", None))
+        .expect("insert provider");
+}
+
+fn wait_for<F: FnMut() -> bool>(what: &str, mut predicate: F) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if predicate() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn webdav_connector_roundtrip_and_stale_write() {
+    let dav = FakeDav::start();
+    let connector = WebDavConnector::new(dav.base_url(), "alice", "app-password").unwrap();
+
+    assert!(connector.list("", None).unwrap().entries.is_empty());
+
+    let marker1 = connector
+        .write("notes/a.txt", b"one", None)
+        .unwrap()
+        .expect("WebDAV returns an ETag");
+    assert_eq!(dav.bytes_of("notes/a.txt").as_deref(), Some(&b"one"[..]));
+    assert_eq!(connector.read("notes/a.txt").unwrap(), b"one");
+
+    let page = connector.list("notes", None).unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].path, "notes/a.txt");
+    assert_eq!(page.entries[0].marker.as_deref(), Some(marker1.as_str()));
+    assert_eq!(page.entries[0].size, 3);
+    assert!(!page.entries[0].is_dir);
+
+    // A stale optimistic marker must fail without touching the remote bytes.
+    let err = connector
+        .write("notes/a.txt", b"two", Some("\"bogus\""))
+        .unwrap_err();
+    assert_eq!(err.code, KdCode::Stale);
+    assert_eq!(connector.read("notes/a.txt").unwrap(), b"one");
+
+    let marker2 = connector
+        .write("notes/a.txt", b"two", Some(&marker1))
+        .unwrap()
+        .unwrap();
+    assert_ne!(marker1, marker2);
+    assert_eq!(connector.read("notes/a.txt").unwrap(), b"two");
+
+    assert_eq!(
+        connector
+            .delete("notes/a.txt", Some("\"bogus\""))
+            .unwrap_err()
+            .code,
+        KdCode::Stale
+    );
+    connector.delete("notes/a.txt", Some(&marker2)).unwrap();
+    assert!(connector.list("notes", None).unwrap().entries.is_empty());
+    assert_eq!(
+        connector.read("notes/a.txt").unwrap_err().code,
+        KdCode::NotFound
+    );
+
+    let auth = dav.state.lock().unwrap().auth_headers.clone();
+    assert!(!auth.is_empty(), "connector must send credentials");
+    assert!(auth.iter().all(|header| header.starts_with("Basic ")));
+}
+
+#[test]
+fn webdav_digest_only_server_is_reported_as_unsupported() {
+    let dav = FakeDav::start();
+    dav.digest_only.store(true, Ordering::SeqCst);
+    let connector = WebDavConnector::new(dav.base_url(), "u", "p").unwrap();
+    let err = connector.list("", None).unwrap_err();
+    assert_eq!(err.code, KdCode::Unsupported);
+    assert!(err.message.to_ascii_lowercase().contains("digest"));
+}
+
+#[test]
+fn local_first_put_get_works_while_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+    let provider = "p-offline";
+    add_provider(&client, provider, "webdav");
+    let connector = MemoryConnector::offline();
+    client
+        .sync_engine()
+        .register_connector(provider, Arc::new(connector.clone()));
+
+    client.put(provider, "notes/a.txt", b"local bytes").unwrap();
+
+    // Readable immediately, before any successful flush.
+    assert_eq!(client.get(provider, "notes/a.txt").unwrap(), b"local bytes");
+    wait_for("queued write", || client.queue_stats().unwrap().0 == 1);
+
+    let _ = client.sync_engine().flush_all();
+    let (pending, oldest) = client.queue_stats().unwrap();
+    assert_eq!(pending, 1, "failed writes stay queued");
+    assert!(oldest.is_some());
+    assert!(connector.bytes_of("notes/a.txt").is_none());
+    let record = client
+        .meta()
+        .get_record(provider, "notes/a.txt")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, "local_dirty");
+}
+
+#[test]
+fn queued_write_retries_after_backoff_and_then_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+    let provider = "p-retry";
+    add_provider(&client, provider, "webdav");
+    let connector = MemoryConnector::new();
+    connector.fail_next(1);
+    client
+        .sync_engine()
+        .register_connector(provider, Arc::new(connector.clone()));
+
+    client.put(provider, "a.txt", b"payload").unwrap();
+    wait_for("first failure recorded", || {
+        client
+            .meta()
+            .due_queue(i64::MAX, 10)
+            .unwrap()
+            .iter()
+            .any(|item| item.last_error.is_some())
+    });
+
+    let due = client.meta().due_queue(i64::MAX, 10).unwrap();
+    assert_eq!(due.len(), 1);
+    let item = &due[0];
+    assert!(item.attempts >= 1);
+    assert!(item
+        .last_error
+        .as_deref()
+        .unwrap_or("")
+        .contains("KD_E_NETWORK"));
+
+    // Clear the jittered backoff so the retry is immediately due.
+    client.meta().fail_queue(item.id, 0, Some(0), "").unwrap();
+    wait_for("successful retry", || {
+        let _ = client.sync_engine().flush_all();
+        client.queue_stats().unwrap().0 == 0
+    });
+
+    assert_eq!(
+        connector.bytes_of("a.txt").as_deref(),
+        Some(&b"payload"[..])
+    );
+    let record = client
+        .meta()
+        .get_record(provider, "a.txt")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, STATE_CLEAN);
+    assert!(record.remote_marker.is_some());
+}
+
+#[test]
+fn stale_write_resolves_with_last_writer_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta: Arc<dyn MetaStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    meta.upsert_provider(&ProviderConfig::new(
+        "p-lww", "webdav", "Test", "test", None,
+    ))
+    .unwrap();
+
+    // Remote starts at v1, then another writer advances it to v2.
+    let connector = MemoryConnector::new();
+    connector.put_remote("a.txt", b"v1-remote");
+    let old_marker = connector.list("", None).unwrap().entries[0]
+        .marker
+        .clone()
+        .unwrap();
+    connector.put_remote("a.txt", b"v2-remote");
+
+    // Drive the engine without starting its worker: deterministic flush.
+    let engine = Arc::new(SyncEngine::new(
+        meta.clone(),
+        Arc::new(MemoryCredStore::new()),
+        Arc::new(NullLogger),
+        dir.path().join("blobs"),
+        Arc::new(StatusHub::new()),
+        SyncPolicy {
+            interval_ms: 0,
+            ..SyncPolicy::default()
+        },
+    ));
+    engine.register_connector("p-lww", Arc::new(connector.clone()));
+
+    let content_ref = engine.write_blob(b"v3-local").unwrap();
+    let mut record = Record::new_local("p-lww", "a.txt", &content_ref, 8);
+    record.remote_marker = Some(old_marker);
+    let client_id = meta.client_id().unwrap();
+    let item = QueueItem::new("p-lww", "a.txt", OP_PUT, Some(content_ref), &client_id);
+    meta.upsert_record_and_enqueue(&record, &item).unwrap();
+
+    engine.flush_all().unwrap();
+
+    // Remote marker is newer, so remote wins; the queued local write is dropped.
+    assert_eq!(
+        connector.bytes_of("a.txt").as_deref(),
+        Some(&b"v2-remote"[..])
+    );
+    assert_eq!(connector.writes.load(Ordering::SeqCst), 0);
+    let stored = meta.get_record("p-lww", "a.txt").unwrap().unwrap();
+    assert_eq!(stored.state, STATE_CLEAN);
+    assert_eq!(
+        stored.remote_marker,
+        connector.list("", None).unwrap().entries[0].marker
+    );
+    assert_eq!(meta.queue_stats().unwrap().0, 0);
+}
+
+#[test]
+fn vault_seals_remote_bytes_and_roundtrips() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+    let provider = "p-vault";
+    add_provider(&client, provider, "webdav");
+    let connector = MemoryConnector::new();
+    client
+        .sync_engine()
+        .register_connector(provider, Arc::new(connector.clone()));
+
+    client.vault_enable(provider, "correct horse").unwrap();
+    assert!(client.vault_status(provider).unwrap());
+
+    client.put(provider, "secret.txt", b"top secret").unwrap();
+    wait_for("sealed flush", || {
+        let _ = client.sync_engine().flush_all();
+        client.queue_stats().unwrap().0 == 0 && connector.bytes_of("secret.txt").is_some()
+    });
+
+    let remote = connector.bytes_of("secret.txt").unwrap();
+    assert_eq!(remote[0], 0x01, "envelope scheme byte");
+    assert!(
+        !remote
+            .windows(b"top secret".len())
+            .any(|window| window == b"top secret"),
+        "plaintext must never reach the remote"
+    );
+    assert_eq!(client.get(provider, "secret.txt").unwrap(), b"top secret");
+
+    // Drop the local cache: get must decrypt the remote envelope.
+    let record = client
+        .meta()
+        .get_record(provider, "secret.txt")
+        .unwrap()
+        .unwrap();
+    let blob = client
+        .sync_engine()
+        .blob_path(record.content_ref.as_deref().unwrap());
+    std::fs::remove_file(&blob).unwrap();
+    let mut cache_lost = record;
+    cache_lost.content_ref = None;
+    client.meta().upsert_record(&cache_lost).unwrap();
+    assert_eq!(client.get(provider, "secret.txt").unwrap(), b"top secret");
+    assert!(connector.reads.load(Ordering::SeqCst) >= 1);
+
+    // A wrong passphrase cannot turn the lock off.
+    assert_eq!(
+        client.vault_disable(provider, "wrong").unwrap_err().code,
+        KdCode::Vault
+    );
+    client.vault_disable(provider, "correct horse").unwrap();
+    wait_for("plaintext flush", || {
+        let _ = client.sync_engine().flush_all();
+        connector.bytes_of("secret.txt").as_deref() == Some(&b"top secret"[..])
+    });
+    assert_eq!(connector.bytes_of("secret.txt").unwrap(), b"top secret");
+}
+
+#[test]
+fn two_clients_keep_separate_metadata_and_blobs() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let client_a = test_client(dir_a.path());
+    let client_b = test_client(dir_b.path());
+    add_provider(&client_a, "pa", "webdav");
+    add_provider(&client_b, "pb", "webdav");
+    let connector_a = MemoryConnector::new();
+    let connector_b = MemoryConnector::new();
+    client_a
+        .sync_engine()
+        .register_connector("pa", Arc::new(connector_a.clone()));
+    client_b
+        .sync_engine()
+        .register_connector("pb", Arc::new(connector_b.clone()));
+
+    client_a.put("pa", "only-a.txt", b"aaa").unwrap();
+    client_b.put("pb", "only-b.txt", b"bbb").unwrap();
+
+    let list_a = client_a.list("pa", "").unwrap();
+    assert!(list_a.items.iter().any(|item| item.path == "only-a.txt"));
+    assert!(!list_a.items.iter().any(|item| item.path == "only-b.txt"));
+    assert!(client_a
+        .meta()
+        .get_record("pa", "only-b.txt")
+        .unwrap()
+        .is_none());
+    assert!(client_b
+        .meta()
+        .get_record("pb", "only-a.txt")
+        .unwrap()
+        .is_none());
+
+    wait_for("a flush", || {
+        let _ = client_a.sync_engine().flush_all();
+        client_a.queue_stats().unwrap().0 == 0
+    });
+    wait_for("b flush", || {
+        let _ = client_b.sync_engine().flush_all();
+        client_b.queue_stats().unwrap().0 == 0
+    });
+    assert_eq!(
+        connector_a.bytes_of("only-a.txt").as_deref(),
+        Some(&b"aaa"[..])
+    );
+    assert!(connector_a.bytes_of("only-b.txt").is_none());
+    assert_eq!(
+        connector_b.bytes_of("only-b.txt").as_deref(),
+        Some(&b"bbb"[..])
+    );
+    assert_ne!(client_a.data_root(), client_b.data_root());
+}
+
+#[test]
+fn ffi_capacity_protocol_end_to_end() {
+    // Keep credentials in process memory: CI has no OS secure store.
+    std::env::set_var("KYLINDRIVER_CRED_STORE", "memory");
+    let dav = FakeDav::start();
+    let dir = tempfile::tempdir().unwrap();
+
+    use kylindriver::ffi::*;
+
+    let data_dir = CString::new(dir.path().to_string_lossy().to_string()).unwrap();
+    let config = kd_client_config {
+        data_dir: data_dir.as_ptr(),
+        interval_ms: 0,
+        on_reconnect: true,
+        metered_ok: true,
+        log_level: 2,
+        logger: std::ptr::null_mut(),
+        kv_user: std::ptr::null_mut(),
+        kv_get: None,
+        kv_set: None,
+        kv_del: None,
+        kv_list: None,
+    };
+    let mut client: *mut kd_client = std::ptr::null_mut();
+    assert_eq!(unsafe { kd_client_new(&config, &mut client) }, KD_OK);
+    assert!(!client.is_null());
+
+    let kind = CString::new("webdav").unwrap();
+    let endpoint = CString::new(dav.base_url()).unwrap();
+    let username = CString::new("alice").unwrap();
+    let password = CString::new("app-password").unwrap();
+    let request = kd_connect_request {
+        kind: kind.as_ptr(),
+        label: std::ptr::null(),
+        endpoint: endpoint.as_ptr(),
+        username: username.as_ptr(),
+        password: password.as_ptr(),
+    };
+    let mut provider: *mut kd_provider = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { kd_provider_connect(client, &request, &mut provider) },
+        KD_OK
+    );
+    assert!(!provider.is_null());
+
+    let uri = CString::new("ffi.txt").unwrap();
+    let payload = b"ffi payload";
+    assert_eq!(
+        unsafe {
+            kd_put(
+                client,
+                provider,
+                uri.as_ptr(),
+                payload.as_ptr(),
+                payload.len() as u64,
+            )
+        },
+        KD_OK
+    );
+
+    // Bytes protocol: a null buffer reports the required length.
+    let mut needed = 0u64;
+    assert_eq!(
+        unsafe {
+            kd_get(
+                client,
+                provider,
+                uri.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        },
+        KD_E_BUFFER_TOO_SMALL
+    );
+    assert_eq!(needed, payload.len() as u64);
+    let mut buffer = vec![0u8; needed as usize];
+    assert_eq!(
+        unsafe {
+            kd_get(
+                client,
+                provider,
+                uri.as_ptr(),
+                buffer.as_mut_ptr(),
+                needed,
+                &mut needed,
+            )
+        },
+        KD_OK
+    );
+    assert_eq!(&buffer, payload);
+
+    // Text protocol: kd_list uses the same two-call shape.
+    let prefix = CString::new("").unwrap();
+    let mut page = kd_list_page {
+        next: [0; 64],
+        total: 0,
+    };
+    let mut list_len = 0u32;
+    assert_eq!(
+        unsafe {
+            kd_list(
+                client,
+                provider,
+                prefix.as_ptr(),
+                &mut page,
+                std::ptr::null_mut(),
+                0,
+                &mut list_len,
+            )
+        },
+        KD_E_BUFFER_TOO_SMALL
+    );
+    assert!(list_len > 0);
+    let mut list_buffer = vec![0u8; list_len as usize];
+    assert_eq!(
+        unsafe {
+            kd_list(
+                client,
+                provider,
+                prefix.as_ptr(),
+                &mut page,
+                list_buffer.as_mut_ptr() as *mut std::ffi::c_char,
+                list_len,
+                &mut list_len,
+            )
+        },
+        KD_OK
+    );
+    let json = String::from_utf8_lossy(&list_buffer);
+    assert!(json.contains("ffi.txt"), "listing json: {json}");
+    assert!(page.total >= 1);
+
+    // Chooser bounds are a typed error, not a panic.
+    let mut info = kd_provider_info {
+        kind: [0; 32],
+        label: [0; 64],
+        display_name: [0; 96],
+        available: false,
+    };
+    assert_eq!(
+        unsafe { kd_provider_info_get(client, 99, &mut info) },
+        KD_E_INVALID_ARG
+    );
+
+    let mut pending = 0u32;
+    let mut oldest = 0u64;
+    assert_eq!(
+        unsafe { kd_queue_stats(client, &mut pending, &mut oldest) },
+        KD_OK
+    );
+
+    assert_eq!(unsafe { kd_provider_disconnect(client, provider) }, KD_OK);
+    unsafe { kd_client_free(client) };
+}
+
+fn shared_client_config(dir: &Path, store: Arc<MemoryCredStore>) -> ClientConfig {
+    let mut config = ClientConfig::new(dir.to_string_lossy().to_string());
+    config.interval_ms = 0;
+    config.cred_store = Some(store);
+    config.logger = Some(Arc::new(NullLogger));
+    config
+}
+
+/// B1 regression: releasing a provider handle (normal shutdown) must keep the
+/// provider row and its credentials so the next process can reopen it.
+#[test]
+fn provider_handle_free_keeps_configuration_and_credentials() {
+    let dav = FakeDav::start();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryCredStore::new());
+    let client = StorageClient::new(shared_client_config(dir.path(), store.clone())).unwrap();
+    let provider_id = client
+        .connect(ConnectRequest {
+            kind: "webdav".into(),
+            label: Some("Test DAV".into()),
+            endpoint: Some(dav.base_url().to_string()),
+            username: Some("alice".into()),
+            password: Some("app-password".into()),
+        })
+        .expect("connect");
+    client
+        .put(&provider_id, "keep.txt", b"survives close")
+        .unwrap();
+    wait_for("upload", || {
+        dav.bytes_of("keep.txt").as_deref() == Some(&b"survives close"[..])
+    });
+
+    let cred_ref = format!("kd-{provider_id}");
+    assert!(store.load(&cred_ref).unwrap().is_some());
+
+    // Normal shutdown releases handles; it must not delete configuration.
+    drop(client);
+
+    let reopened = StorageClient::new(shared_client_config(dir.path(), store.clone())).unwrap();
+    let providers = reopened.meta().list_providers().unwrap();
+    assert!(
+        providers.iter().any(|p| p.id == provider_id),
+        "provider row must survive a normal close"
+    );
+    assert!(
+        store.load(&cred_ref).unwrap().is_some(),
+        "credential must survive a normal close"
+    );
+    assert_eq!(
+        reopened.get(&provider_id, "keep.txt").unwrap(),
+        b"survives close",
+        "the persisted provider must be usable without re-entering credentials"
+    );
+}
+
+/// B3 regression: a PROPFIND body is server-controlled. Traversal or
+/// cross-collection hrefs must never become records or requests.
+#[test]
+fn webdav_hostile_propfind_hrefs_are_ignored() {
+    let dav = FakeDav::start();
+    let connector = WebDavConnector::new(dav.base_url(), "alice", "app-password").unwrap();
+    connector.write("ok.txt", b"safe", None).unwrap();
+    dav.inject_href("/dav/../escape.txt");
+    dav.inject_href("/dav/%2e%2e/%2e%2e/etc/passwd");
+    dav.inject_href("https://evil.example/other/x.txt");
+
+    let page = connector.list("", None).unwrap();
+    let paths: Vec<&str> = page.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, vec!["ok.txt"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+    let provider = "p-hostile";
+    add_provider(&client, provider, "webdav");
+    client
+        .sync_engine()
+        .register_connector(provider, Arc::new(connector));
+    client
+        .sync_engine()
+        .sync_pass(provider, false)
+        .expect("sync pass");
+
+    let records = client.meta().list_records(provider).unwrap();
+    assert_eq!(
+        records.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        vec!["ok.txt"]
+    );
+    let requests = dav.state.lock().unwrap().requests.clone();
+    assert!(
+        requests
+            .iter()
+            .all(|line| !line.contains("escape") && !line.contains("etc/passwd")),
+        "hostile hrefs must never be requested: {requests:?}"
+    );
+}
+
+struct HostileConnector {
+    reads: Arc<AtomicUsize>,
+}
+
+impl Connector for HostileConnector {
+    fn kind(&self) -> &'static str {
+        "webdav"
+    }
+
+    fn probe(&self) -> kylindriver::error::Result<ProbeInfo> {
+        Ok(ProbeInfo {
+            kind: "webdav".into(),
+            label: "Hostile".into(),
+            available: true,
+            detail: "test connector".into(),
+        })
+    }
+
+    fn list(&self, _prefix: &str, _cursor: Option<&str>) -> kylindriver::error::Result<Page> {
+        Ok(Page {
+            entries: vec![
+                RemoteEntry {
+                    path: "../escape.txt".into(),
+                    marker: Some("v1".into()),
+                    mtime: Some(1),
+                    size: 4,
+                    is_dir: false,
+                },
+                RemoteEntry {
+                    path: "safe.txt".into(),
+                    marker: Some("v2".into()),
+                    mtime: Some(1),
+                    size: 4,
+                    is_dir: false,
+                },
+            ],
+            next: None,
+        })
+    }
+
+    fn read(&self, path: &str) -> kylindriver::error::Result<Vec<u8>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(path.as_bytes().to_vec())
+    }
+
+    fn write(
+        &self,
+        _path: &str,
+        _bytes: &[u8],
+        _expect: Option<&str>,
+    ) -> kylindriver::error::Result<Option<String>> {
+        Ok(Some("v3".into()))
+    }
+
+    fn delete(&self, _path: &str, _expect: Option<&str>) -> kylindriver::error::Result<()> {
+        Ok(())
+    }
+
+    fn begin_chunked(&self, _path: &str, _total: u64) -> kylindriver::error::Result<ChunkSession> {
+        Err(KdError::unsupported("test connector has no chunked upload"))
+    }
+}
+
+/// B3 defense in depth: even if a connector returns a traversal path, the sync
+/// engine filters it before creating a record or reading it.
+#[test]
+fn sync_skips_remote_paths_with_traversal() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+    let provider = "p-traversal";
+    add_provider(&client, provider, "webdav");
+    let connector = Arc::new(HostileConnector {
+        reads: Arc::new(AtomicUsize::new(0)),
+    });
+    client
+        .sync_engine()
+        .register_connector(provider, connector.clone());
+
+    client
+        .sync_engine()
+        .sync_pass(provider, false)
+        .expect("sync pass");
+
+    let records = client.meta().list_records(provider).unwrap();
+    assert_eq!(
+        records.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        vec!["safe.txt"]
+    );
+    assert_eq!(
+        connector.reads.load(Ordering::SeqCst),
+        1,
+        "only the safe entry may be downloaded"
+    );
+}
+
+/// B2 regression: tokens persisted by `oauth_complete` before a crash are
+/// adopted by the next `connect` without re-running the browser flow.
+#[test]
+fn google_pending_credential_is_adopted_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryCredStore::new());
+    let pending = OAuthCredential {
+        access_token: "pending-access".into(),
+        refresh_token: Some("pending-refresh".into()),
+        expires_at: Some(now_ms() + 3_600_000),
+        token_endpoint: "https://oauth2.googleapis.com/token".into(),
+        client_id: "client".into(),
+        scope: "drive.file".into(),
+    };
+    store_json(&*store, "kd-oauth-pending-google_drive", &pending).unwrap();
+
+    let client = StorageClient::new(shared_client_config(dir.path(), store.clone())).unwrap();
+    let provider_id = client
+        .connect(ConnectRequest {
+            kind: "google_drive".into(),
+            ..Default::default()
+        })
+        .expect("adopt the persisted pending credential");
+
+    assert!(
+        store
+            .load("kd-oauth-pending-google_drive")
+            .unwrap()
+            .is_none(),
+        "the pending hand-off must be consumed exactly once"
+    );
+    let stored: OAuthCredential = load_json(&*store, &format!("kd-{provider_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.access_token, "pending-access");
+    assert_eq!(stored.refresh_token.as_deref(), Some("pending-refresh"));
+    assert!(client.meta().get_provider(&provider_id).unwrap().is_some());
+}
+
+struct TokenServer {
+    url: String,
+    calls: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TokenServer {
+    fn start() -> TokenServer {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind token server");
+        let port = server
+            .server_addr()
+            .to_ip()
+            .expect("tcp listener address")
+            .port();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_calls = calls.clone();
+        let thread_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match server.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Some(mut request)) => {
+                        thread_calls.fetch_add(1, Ordering::SeqCst);
+                        let mut body = String::new();
+                        let _ = request.as_reader().read_to_string(&mut body);
+                        let payload = r#"{"access_token":"refreshed-access","expires_in":3600,"token_type":"Bearer"}"#;
+                        let response = tiny_http::Response::from_string(payload).with_header(
+                            tiny_http::Header::from_bytes(
+                                &b"Content-Type"[..],
+                                &b"application/json"[..],
+                            )
+                            .unwrap(),
+                        );
+                        let _ = request.respond(response);
+                    }
+                    Ok(None) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        TokenServer {
+            url: format!("http://127.0.0.1:{port}/token"),
+            calls,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for TokenServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// B2 regression: the expiry/refresh check must run before the cached
+/// connector is returned, and a refreshed token rebuilds the connector.
+#[test]
+fn google_token_refreshes_before_cached_connector_is_reused() {
+    let tokens = TokenServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryCredStore::new());
+    let client = StorageClient::new(shared_client_config(dir.path(), store.clone())).unwrap();
+
+    let pending = OAuthCredential {
+        access_token: "initial-access".into(),
+        refresh_token: Some("refresh-1".into()),
+        expires_at: Some(now_ms() + 3_600_000),
+        token_endpoint: tokens.url.clone(),
+        client_id: "client".into(),
+        scope: "drive.file".into(),
+    };
+    store_json(&*store, "kd-oauth-pending-google_drive", &pending).unwrap();
+    let provider_id = client
+        .connect(ConnectRequest {
+            kind: "google_drive".into(),
+            ..Default::default()
+        })
+        .expect("connect");
+
+    // Simulate the access token expiring while the client keeps running.
+    let expired = OAuthCredential {
+        access_token: "expired-access".into(),
+        refresh_token: Some("refresh-1".into()),
+        expires_at: Some(now_ms() - 1_000),
+        token_endpoint: tokens.url.clone(),
+        client_id: "client".into(),
+        scope: "drive.file".into(),
+    };
+    store_json(&*store, &format!("kd-{provider_id}"), &expired).unwrap();
+
+    // Resolving the connector must refresh before returning the cached one.
+    let _ = client.connector_for(&provider_id).unwrap();
+    assert_eq!(tokens.calls.load(Ordering::SeqCst), 1);
+    let refreshed: OAuthCredential = load_json(&*store, &format!("kd-{provider_id}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed.access_token, "refreshed-access");
+    assert_eq!(refreshed.refresh_token.as_deref(), Some("refresh-1"));
+
+    // A second resolution reuses the cached connector without another refresh.
+    let _ = client.connector_for(&provider_id).unwrap();
+    assert_eq!(tokens.calls.load(Ordering::SeqCst), 1);
+}

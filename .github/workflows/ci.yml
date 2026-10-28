@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-14, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
+      # One command for every OS: fmt, clippy, cargo test, case lists, Python
+      # wrapper E2E, then build/<os-arch>/ packaging. Keep this identical to
+      # scripts/build.py — never add a bare cargo/npm/flutter step here.
+      - name: Build, test, package
+        run: python scripts/build.py package
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kylindriver-${{ matrix.os }}
+          path: build/
+          if-no-files-found: error
+          retention-days: 7
