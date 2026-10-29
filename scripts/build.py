@@ -10,11 +10,11 @@ manifest fragment for the release workflow, and ``clean`` removes build output.
 The script is stdlib-only (Python 3.11+) and never writes outside ``build/``.
 
 Usage:
-    python scripts/build.py build   [--debug] [--target os-arch]
+    python scripts/build.py build   [--debug] [--target os-arch] [--with-icloud-bridge]
     python scripts/build.py test    [--skip-wrappers]
     python scripts/build.py e2e    [--skip-packaged-check]
     python scripts/build.py clean  [target ...]
-    python scripts/build.py package [--skip-tests] [--debug]
+    python scripts/build.py package [--skip-tests] [--debug] [--with-icloud-bridge]
     python scripts/build.py publish --version v0.1.0-rc1
 """
 
@@ -67,6 +67,12 @@ MIN_SDK = {
     "darwin-arm64": "macos-11.0",
 }
 
+# The iCloud connector is a Swift/CloudKit bridge linked into the crate, so it can
+# only be built where Apple's toolchain and SDK exist (tech_design.md §3.6). It is
+# off by default: the default gate never needs swiftc, and other platforms link
+# the connector without it.
+ICLOUD_BRIDGE_FEATURE = "icloud-bridge"
+
 
 class BuildError(RuntimeError):
     """A failed build gate. The message is the actionable diagnosis."""
@@ -97,6 +103,19 @@ def cargo_profile(debug: bool) -> str:
 def cargo_args(debug: bool, *args: str) -> list[str]:
     profile = [] if debug else ["--release"]
     return ["cargo", *args, *profile]
+
+
+def require_icloud_bridge_host() -> None:
+    """Gate `--with-icloud-bridge` on an Apple host with the Swift compiler."""
+    if not host_platform().startswith("darwin"):
+        raise BuildError(
+            "--with-icloud-bridge links the Swift CloudKit bridge and is only "
+            "available on macOS/iOS hosts"
+        )
+    if shutil.which("swiftc") is None:
+        raise BuildError(
+            "--with-icloud-bridge needs swiftc; install the Xcode command line tools"
+        )
 
 
 def run(cmd: list[str], *, env: dict[str, str] | None = None) -> None:
@@ -271,7 +290,7 @@ def validate_case_lists() -> None:
 # ---------------------------------------------------------------------------
 
 
-def build(debug: bool = False, target: str | None = None) -> None:
+def build(debug: bool = False, target: str | None = None, icloud_bridge: bool = False) -> None:
     slug = host_platform()
     if target and target != slug:
         raise BuildError(
@@ -282,7 +301,12 @@ def build(debug: bool = False, target: str | None = None) -> None:
     run(["cargo", "--version"])
     run(["rustc", "--version"])
     check_headers()
-    run(cargo_args(debug, "build", "--workspace"))
+    args = cargo_args(debug, "build", "--workspace")
+    if icloud_bridge:
+        require_icloud_bridge_host()
+        args += ["--features", ICLOUD_BRIDGE_FEATURE]
+        print("iCloud bridge: linking the Swift CloudKit bridge into this build")
+    run(args)
     check_header_generated()
     lib = target_dir(debug) / library_name(slug)
     if not lib.is_file():
@@ -364,11 +388,17 @@ def clean(targets: list[str] | None = None) -> None:
     print("note: build/include/<header> is cargo-managed; run `build` to regenerate it")
 
 
-def package(debug: bool = False, skip_tests: bool = False) -> Path:
+def package(debug: bool = False, skip_tests: bool = False, icloud_bridge: bool = False) -> Path:
     if not skip_tests:
         test(debug=debug)
+        if icloud_bridge:
+            # The gate above runs without the bridge, so it never needs a Swift
+            # toolchain. Test and rebuild the configuration that does carry it,
+            # so the packaged library is the linked one — and was tested as such.
+            run(["cargo", "test", "--workspace", "--features", ICLOUD_BRIDGE_FEATURE])
+            build(debug=debug, icloud_bridge=True)
     else:
-        build(debug=debug)
+        build(debug=debug, icloud_bridge=icloud_bridge)
         validate_case_lists()
 
     slug = host_platform()
@@ -443,7 +473,7 @@ def make_tarball(package_dir: Path, destination: Path) -> None:
             gz.write(raw.getvalue())
 
 
-def publish(version: str) -> Path:
+def publish(version: str, icloud_bridge: bool = False) -> Path:
     if not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", version):
         raise BuildError(f"--version must look like v0.1.0-rc1, got {version!r}")
     crate_version = read_version()
@@ -452,7 +482,7 @@ def publish(version: str) -> Path:
             f"--version {version} does not match the crate version {crate_version}"
         )
 
-    package_dir = package()
+    package_dir = package(icloud_bridge=icloud_bridge)
     slug = host_platform()
     release = BUILD / "release"
     release.mkdir(parents=True, exist_ok=True)
@@ -508,6 +538,11 @@ def main(argv: list[str] | None = None) -> int:
     build_cmd.add_argument("--debug", action="store_true", help="debug profile")
     build_cmd.add_argument("--release", action="store_true", help="release profile (default)")
     build_cmd.add_argument("--target", help="os-arch slug (native only)")
+    build_cmd.add_argument(
+        "--with-icloud-bridge",
+        action="store_true",
+        help="link the Swift CloudKit bridge (Apple hosts only)",
+    )
 
     test_cmd = sub.add_parser("test", help="run every quality gate")
     test_cmd.add_argument(
@@ -531,14 +566,28 @@ def main(argv: list[str] | None = None) -> int:
     package_cmd.add_argument(
         "--skip-tests", action="store_true", help="package without running the gates"
     )
+    package_cmd.add_argument(
+        "--with-icloud-bridge",
+        action="store_true",
+        help="link the Swift CloudKit bridge (Apple hosts only)",
+    )
 
     publish_cmd = sub.add_parser("publish", help="stage a KylinArtifacts release")
     publish_cmd.add_argument("--version", required=True, help="release tag, e.g. v0.1.0-rc1")
+    publish_cmd.add_argument(
+        "--with-icloud-bridge",
+        action="store_true",
+        help="ship the Apple artifact with the Swift CloudKit bridge linked in",
+    )
 
     args = parser.parse_args(argv)
     try:
         if args.command == "build":
-            build(debug=args.debug, target=args.target)
+            build(
+                debug=args.debug,
+                target=args.target,
+                icloud_bridge=args.with_icloud_bridge,
+            )
         elif args.command == "test":
             test(skip_wrappers=args.skip_wrappers)
         elif args.command == "e2e":
@@ -546,9 +595,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "clean":
             clean(args.targets)
         elif args.command == "package":
-            package(debug=args.debug, skip_tests=args.skip_tests)
+            package(
+                debug=args.debug,
+                skip_tests=args.skip_tests,
+                icloud_bridge=args.with_icloud_bridge,
+            )
         elif args.command == "publish":
-            publish(args.version)
+            publish(args.version, icloud_bridge=args.with_icloud_bridge)
     except BuildError as err:
         print(f"\nbuild.py: error: {err}", file=sys.stderr)
         return 1

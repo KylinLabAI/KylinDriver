@@ -276,7 +276,10 @@ pub unsafe extern "C" fn kd_provider_info_get(
         copy_cstr(&mut out.kind, info.kind);
         copy_cstr(&mut out.label, info.label);
         copy_cstr(&mut out.display_name, info.display_name);
-        out.available = info.available;
+        // iCloud is the one kind whose availability is decided at runtime (the
+        // CloudKit bridge and the host app's entitlement, tech_design.md §3.6).
+        out.available = crate::connector::runtime_probe(info.kind)
+            .map_or(info.available, |probe| probe.available);
         Ok(())
     })
 }

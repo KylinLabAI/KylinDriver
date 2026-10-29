@@ -5,8 +5,9 @@ use crate::connector::cloud::{
     OAuthClientConfig, OneDriveConnector, Pkce,
 };
 use crate::connector::huawei::{huawei_client_id, huawei_oauth_config, HuaweiDriveConnector};
+use crate::connector::icloud::{ICloudConnector, ICLOUD_LABEL};
 use crate::connector::webdav::WebDavConnector;
-use crate::connector::{kind_info, require_kind, Connector, KindInfo};
+use crate::connector::{kind_info, require_kind, runtime_probe, Connector, KindInfo};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cred::OsCredStore;
 use crate::cred::{
@@ -215,6 +216,12 @@ impl StorageClient {
 
     pub fn probe(&self, kind: &str) -> Result<ProbeInfo> {
         let info = require_kind(kind)?;
+        // iCloud availability is a runtime property — the CloudKit bridge must be
+        // linked and the host app entitled — so probe instead of trusting the
+        // build-time flag (tech_design.md §3.6).
+        if let Some(probe) = runtime_probe(info.kind) {
+            return Ok(probe);
+        }
         Ok(ProbeInfo {
             kind: info.kind.to_string(),
             label: info.display_name.to_string(),
@@ -227,6 +234,11 @@ impl StorageClient {
     /// before any row is written, so failed credentials leave no provider.
     pub fn connect(&self, request: ConnectRequest) -> Result<String> {
         let info = require_kind(&request.kind)?;
+        // `connect_icloud` decides availability by probing the bridge, so the
+        // build-time flag must not reject it first.
+        if info.kind == "icloud" {
+            return self.connect_icloud(&request);
+        }
         if !info.available {
             return Err(KdError::unavailable(format!(
                 "{} is not available: {}",
@@ -396,6 +408,36 @@ impl StorageClient {
         if let Ok(mut tokens) = self.pending_tokens.lock() {
             tokens.remove("huawei_drive");
         }
+        self.sync.register_connector(&id, Arc::new(connector));
+        Ok(id)
+    }
+
+    /// iCloud has no credentials to collect: the OS holds the account and the
+    /// bridge holds the container, so "connect" verifies the container is
+    /// reachable and then persists an `icloud_container` provider row.
+    fn connect_icloud(&self, request: &ConnectRequest) -> Result<String> {
+        let connector = ICloudConnector::new();
+        let probe = connector.probe()?;
+        if !probe.available {
+            return Err(KdError::unavailable(probe.detail));
+        }
+        // An entitlement can be present while the container is not reachable
+        // (signed out of iCloud, zone missing): verify before writing the row.
+        match connector.list("", None) {
+            Ok(_) => {}
+            Err(err) if err.code == crate::error::KdCode::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut provider = ProviderConfig::new(
+            &id,
+            "icloud",
+            request.label.as_deref().unwrap_or(ICLOUD_LABEL),
+            "icloud_container",
+            None,
+        );
+        provider.status = PROVIDER_CONNECTED.to_string();
+        self.meta.upsert_provider(&provider)?;
         self.sync.register_connector(&id, Arc::new(connector));
         Ok(id)
     }

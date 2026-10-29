@@ -3,10 +3,13 @@
 
 #![allow(dead_code)]
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use kylindriver::connector::icloud::CloudKitTransport;
 use kylindriver::connector::Connector;
 use kylindriver::error::{KdError, Result};
-use kylindriver::model::{ChunkSession, Page, ProbeInfo, RemoteEntry};
-use std::collections::HashMap;
+use kylindriver::model::{now_ms, ChunkSession, Page, ProbeInfo, RemoteEntry};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -709,6 +712,406 @@ fn kit_param(query: &str, name: &str) -> Option<String> {
         .filter_map(|pair| pair.split_once('='))
         .find(|(key, _)| *key == name)
         .map(|(_, value)| decode_percent(value))
+}
+
+// ---------------------------------------------------------------------------
+// Fake CloudKit bridge
+// ---------------------------------------------------------------------------
+
+/// One record in the fake container, addressed exactly like the Swift bridge: by
+/// a name derived from the path, with `path` kept as a plain field.
+#[derive(Debug, Clone)]
+pub struct CloudRecord {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub mtime_ms: i64,
+    /// Mirrors CloudKit's `recordChangeTag`.
+    pub tag: String,
+}
+
+/// The record name is a pure function of the path, so a write to a known path can
+/// never mint a second record. The real bridge uses SHA-256 hex; what the tests
+/// depend on is determinism, which this mimics.
+fn cloud_record_name(path: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+#[derive(Debug)]
+struct CloudState {
+    records: BTreeMap<String, CloudRecord>,
+    tag_seq: u64,
+    last_mtime: i64,
+    page_size: usize,
+    available: bool,
+    detail: String,
+    requests: Vec<String>,
+}
+
+impl CloudState {
+    fn new() -> CloudState {
+        CloudState {
+            records: BTreeMap::new(),
+            tag_seq: 0,
+            last_mtime: 0,
+            page_size: 0,
+            available: true,
+            detail: "CloudKit container iCloud.test.container \u{2014} this app's own iCloud space"
+                .to_string(),
+            requests: Vec::new(),
+        }
+    }
+
+    /// CloudKit's change tag is server-assigned and carries no ordering, so the
+    /// fake must not hand out a monotonic counter: that would manufacture the
+    /// ordering the real token lacks and hide a marker-ranking bug.
+    fn next_tag(&mut self) -> String {
+        self.tag_seq += 1;
+        let mut mix = self
+            .tag_seq
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(0x1234_5678);
+        mix ^= mix >> 29;
+        mix = mix.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mix ^= mix >> 32;
+        format!("{:08x}", mix & 0xffff_ffff)
+    }
+
+    /// Strictly increasing so two writes in one millisecond still order by the
+    /// marker's timestamp key, the way a server clock would.
+    fn next_mtime(&mut self) -> i64 {
+        let now = now_ms();
+        self.last_mtime = now.max(self.last_mtime + 1);
+        self.last_mtime
+    }
+
+    /// The bridge owns the marker format: "{ordering key}|{change tag}", the key
+    /// zero-padded to a fixed width so lexicographic ranking equals numeric.
+    fn marker(record: &CloudRecord) -> String {
+        format!("{:013}|{}", record.mtime_ms, record.tag)
+    }
+
+    /// Only the part after the first `|` is the change tag the container guards
+    /// on; a marker with no `|` is treated as a bare tag.
+    fn change_tag(marker: &str) -> &str {
+        match marker.split_once('|') {
+            Some((_, tag)) => tag,
+            None => marker,
+        }
+    }
+
+    fn stored(&self, path: &str) -> Option<&CloudRecord> {
+        self.records.get(&cloud_record_name(path))
+    }
+}
+
+/// In-memory stand-in for the Swift bridge: it speaks the same JSON request/reply
+/// protocol, so the Rust side of the boundary is exercised for real (paths,
+/// base64 content, change tags as markers, typed error codes).
+pub struct FakeCloudKit {
+    state: Arc<Mutex<CloudState>>,
+}
+
+impl FakeCloudKit {
+    pub fn new() -> FakeCloudKit {
+        FakeCloudKit {
+            state: Arc::new(Mutex::new(CloudState::new())),
+        }
+    }
+
+    /// A bridge whose container is missing or not entitled: `probe` and every
+    /// operation fail with KD_E_PROVIDER_UNAVAILABLE (code 4).
+    pub fn unavailable(detail: &str) -> FakeCloudKit {
+        let fake = FakeCloudKit::new();
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.available = false;
+            state.detail = detail.to_string();
+        }
+        fake
+    }
+
+    pub fn set_page_size(&self, size: usize) {
+        self.state.lock().unwrap().page_size = size;
+    }
+
+    /// The full version marker the container reports for `path`.
+    pub fn marker_of(&self, path: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .stored(path)
+            .map(CloudState::marker)
+    }
+
+    pub fn tag_of(&self, path: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .stored(path)
+            .map(|record| record.tag.clone())
+    }
+
+    pub fn bytes_of(&self, path: &str) -> Option<Vec<u8>> {
+        self.state
+            .lock()
+            .unwrap()
+            .stored(path)
+            .map(|record| record.bytes.clone())
+    }
+
+    /// Paths currently held by the container, sorted by record name.
+    pub fn paths(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .records
+            .values()
+            .map(|record| record.path.clone())
+            .collect()
+    }
+
+    /// Another device writes this path: same record, new bytes and change tag.
+    pub fn put_remote(&self, path: &str, bytes: &[u8]) -> String {
+        let mut state = self.state.lock().unwrap();
+        let tag = state.next_tag();
+        let mtime_ms = state.next_mtime();
+        let name = cloud_record_name(path);
+        let record = CloudRecord {
+            path: path.to_string(),
+            bytes: bytes.to_vec(),
+            mtime_ms,
+            tag,
+        };
+        let marker = CloudState::marker(&record);
+        state.records.insert(name, record);
+        marker
+    }
+
+    /// Operation names the connector sent, in order.
+    pub fn ops(&self) -> Vec<String> {
+        self.state.lock().unwrap().requests.clone()
+    }
+}
+
+impl Default for FakeCloudKit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// CloudKit error codes the bridge reports (tech_design.md §3.8).
+const KD_CLOUD_INVALID: i32 = 1;
+const KD_CLOUD_NOT_FOUND: i32 = 3;
+const KD_CLOUD_UNAVAILABLE: i32 = 4;
+const KD_CLOUD_STALE: i32 = 7;
+const KD_CLOUD_UNSUPPORTED: i32 = 11;
+
+fn cloud_ok(payload: serde_json::Value) -> String {
+    let mut object = match payload {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    object.insert("ok".to_string(), serde_json::Value::Bool(true));
+    serde_json::Value::Object(object).to_string()
+}
+
+fn cloud_fail(code: i32, message: &str) -> String {
+    serde_json::json!({"ok": false, "code": code, "message": message}).to_string()
+}
+
+/// CloudKit hands out an opaque continuation cursor, so the fake encodes one too:
+/// a test that asserted a plain offset would be pinning the mock's invention.
+fn cloud_encode_cursor(offset: usize) -> String {
+    BASE64.encode(format!("page:{offset}"))
+}
+
+fn cloud_decode_cursor(cursor: &str) -> Option<usize> {
+    let decoded = BASE64.decode(cursor.as_bytes()).ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    text.strip_prefix("page:")?.parse().ok()
+}
+
+impl CloudKitTransport for FakeCloudKit {
+    fn call(&self, request: &str) -> Result<String> {
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(request) else {
+            return Ok(cloud_fail(KD_CLOUD_INVALID, "malformed bridge request"));
+        };
+        let Some(op) = payload.get("op").and_then(|value| value.as_str()) else {
+            return Ok(cloud_fail(KD_CLOUD_INVALID, "malformed bridge request"));
+        };
+        let op = op.to_string();
+        let mut state = self.state.lock().unwrap();
+        state.requests.push(op.clone());
+
+        let field = |key: &str| {
+            payload
+                .get(key)
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        };
+
+        if op == "probe" {
+            if !state.available {
+                return Ok(cloud_fail(KD_CLOUD_UNAVAILABLE, &state.detail));
+            }
+            return Ok(cloud_ok(serde_json::json!({
+                "available": true,
+                "detail": state.detail,
+            })));
+        }
+        if !state.available {
+            return Ok(cloud_fail(KD_CLOUD_UNAVAILABLE, &state.detail));
+        }
+
+        match op.as_str() {
+            "list" => {
+                let prefix = field("prefix").unwrap_or_default();
+                let offset = field("cursor")
+                    .as_deref()
+                    .and_then(cloud_decode_cursor)
+                    .unwrap_or(0);
+                // A prefix names a folder, so a child is the folder itself or
+                // anything under `<prefix>/` — never a sibling like "notes.txt".
+                let mut matching: Vec<&CloudRecord> = state
+                    .records
+                    .values()
+                    .filter(|record| {
+                        prefix.is_empty()
+                            || record.path == prefix
+                            || record.path.starts_with(&format!("{prefix}/"))
+                    })
+                    .collect();
+                // The real query sorts by path, so paging must see a stable order.
+                matching.sort_by(|a, b| a.path.cmp(&b.path));
+                let limit = if state.page_size == 0 {
+                    matching.len()
+                } else {
+                    state.page_size
+                };
+                let end = (offset + limit).min(matching.len());
+                let slice = if offset < matching.len() {
+                    &matching[offset..end]
+                } else {
+                    &[]
+                };
+                let entries: Vec<serde_json::Value> = slice
+                    .iter()
+                    .map(|record| {
+                        serde_json::json!({
+                            "path": record.path,
+                            "size": record.bytes.len(),
+                            "mtimeMs": record.mtime_ms,
+                            "marker": CloudState::marker(record),
+                        })
+                    })
+                    .collect();
+                let mut reply = serde_json::json!({"entries": entries});
+                if end < matching.len() {
+                    reply["next"] = serde_json::Value::String(cloud_encode_cursor(end));
+                }
+                Ok(cloud_ok(reply))
+            }
+            "read" => {
+                let Some(path) = field("path") else {
+                    return Ok(cloud_fail(
+                        KD_CLOUD_INVALID,
+                        "the bridge request is missing 'path'",
+                    ));
+                };
+                match state.stored(&path) {
+                    Some(record) => Ok(cloud_ok(serde_json::json!({
+                        "data": BASE64.encode(&record.bytes),
+                    }))),
+                    None => Ok(cloud_fail(
+                        KD_CLOUD_NOT_FOUND,
+                        &format!("{path}: no such record"),
+                    )),
+                }
+            }
+            "write" => {
+                let (Some(path), Ok(bytes)) = (
+                    field("path"),
+                    BASE64.decode(field("data").unwrap_or_default().as_bytes()),
+                ) else {
+                    return Ok(cloud_fail(KD_CLOUD_INVALID, "bad write request"));
+                };
+                let expect = field("expect");
+                // Resolve the optimistic guard against the change tag before
+                // mutating: a conditional write must fail without touching the
+                // stored bytes.
+                if expect.is_some() {
+                    match state.stored(&path).map(|record| record.tag.clone()) {
+                        None => {
+                            return Ok(cloud_fail(
+                                KD_CLOUD_STALE,
+                                &format!("{path}: the record no longer exists"),
+                            ))
+                        }
+                        Some(tag)
+                            if expect.as_deref().map(CloudState::change_tag)
+                                != Some(tag.as_str()) =>
+                        {
+                            return Ok(cloud_fail(
+                                KD_CLOUD_STALE,
+                                &format!("{path}: the record changed on another device"),
+                            ))
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let tag = state.next_tag();
+                let mtime_ms = state.next_mtime();
+                let record = CloudRecord {
+                    path,
+                    bytes,
+                    mtime_ms,
+                    tag,
+                };
+                let marker = CloudState::marker(&record);
+                state
+                    .records
+                    .insert(cloud_record_name(&record.path), record);
+                Ok(cloud_ok(serde_json::json!({"marker": marker})))
+            }
+            "delete" => {
+                let Some(path) = field("path") else {
+                    return Ok(cloud_fail(
+                        KD_CLOUD_INVALID,
+                        "the bridge request is missing 'path'",
+                    ));
+                };
+                let expect = field("expect");
+                let current = state.stored(&path).map(|record| record.tag.clone());
+                let Some(current) = current else {
+                    return Ok(cloud_fail(
+                        KD_CLOUD_NOT_FOUND,
+                        &format!("{path}: no such record"),
+                    ));
+                };
+                if expect
+                    .as_deref()
+                    .map(CloudState::change_tag)
+                    .is_some_and(|tag| tag != current)
+                {
+                    return Ok(cloud_fail(
+                        KD_CLOUD_STALE,
+                        &format!("{path}: the record changed on another device"),
+                    ));
+                }
+                state.records.remove(&cloud_record_name(&path));
+                Ok(cloud_ok(serde_json::json!({})))
+            }
+            other => Ok(cloud_fail(
+                KD_CLOUD_UNSUPPORTED,
+                &format!("unsupported bridge operation: {other}"),
+            )),
+        }
+    }
 }
 
 /// In-memory connector with controllable write failures.
