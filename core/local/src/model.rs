@@ -265,12 +265,18 @@ impl Lww {
     ///
     /// Never compares local wall clock with a remote timestamp without a stored
     /// reference: when the remote marker is unchanged, local wins.
+    ///
+    /// When a marker is composite (`"key|detail"`), only the part before the
+    /// first `|` is the content-version comparison key — e.g. OneDrive stores
+    /// `"{cTag}|{eTag}"`, and a metadata-only remote change keeps the cTag, so
+    /// it must not be seen as a content change. Markers without `|` (Google
+    /// `md5:version`) compare as a whole.
     pub fn decide(local: &Record, remote: &RemoteEntry) -> Winner {
         match (&local.remote_marker, &remote.marker) {
             (Some(lm), Some(rm)) if lm != rm => {
-                // Provider-defined marker ordering. Markers that are opaque but
-                // ordered (Drive version ids, CloudKit change tags) compare here.
-                if rm > lm {
+                let lk = lm.split('|').next().unwrap_or(lm.as_str());
+                let rk = rm.split('|').next().unwrap_or(rm.as_str());
+                if rk > lk {
                     Winner::Remote
                 } else {
                     Winner::Local
