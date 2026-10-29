@@ -16,8 +16,18 @@ use reqwest::blocking::Client;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use std::time::Duration;
 use url::Url;
+
+/// Segments of a OneDrive addressable path are encoded with this set: keep
+/// unreserved chars plus `- _ . ~` (and the `:/` `:` delimiters are added
+/// literally outside the segments).
+const ONEDRIVE_PATH_SET: percent_encoding::AsciiSet = NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 pub const GOOGLE_AUTHORIZE: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const GOOGLE_TOKEN: &str = "https://oauth2.googleapis.com/token";
@@ -81,6 +91,16 @@ impl OAuthClientConfig {
             token_endpoint: GOOGLE_TOKEN.to_string(),
             client_id: client_id.to_string(),
             scopes: GOOGLE_SCOPE.to_string(),
+            redirect_uri: DEFAULT_REDIRECT_URI.to_string(),
+        }
+    }
+
+    pub fn onedrive(client_id: &str) -> OAuthClientConfig {
+        OAuthClientConfig {
+            authorize_endpoint: ONEDRIVE_AUTHORIZE.to_string(),
+            token_endpoint: ONEDRIVE_TOKEN.to_string(),
+            client_id: client_id.to_string(),
+            scopes: ONEDRIVE_SCOPE.to_string(),
             redirect_uri: DEFAULT_REDIRECT_URI.to_string(),
         }
     }
@@ -664,9 +684,367 @@ impl Connector for GoogleDriveConnector {
     }
 }
 
+/// OneDrive (Microsoft Graph, app-folder scope) connector (tech_design.md §3.5).
+///
+/// Uses the `Files.ReadWrite.AppFolder` scope so all objects live under the
+/// app's `/Apps/KylinDriver` folder; `special/approot` addresses that root and
+/// Graph auto-creates intermediate folders on upload. The connector only needs
+/// the bearer access token from the PKCE core.
+pub const ONEDRIVE_AUTHORIZE: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
+pub const ONEDRIVE_TOKEN: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+pub const ONEDRIVE_SCOPE: &str = "Files.ReadWrite.AppFolder offline_access";
+pub const ONEDRIVE_GRAPH: &str = "https://graph.microsoft.com/v1.0";
+
+pub fn onedrive_client_id() -> Option<String> {
+    std::env::var("KYLINDRIVER_ONEDRIVE_CLIENT_ID")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| option_env!("KYLINDRIVER_ONEDRIVE_CLIENT_ID").map(str::to_string))
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// Split a stored OneDrive marker (`"{cTag}|{eTag}"`) into the eTag used for the
+/// `If-Match` header. Graph compares the immutable eTag on conditional writes,
+/// not the mutable cTag, so the eTag is stored after the `|` separator.
+fn onedrive_if_match(marker: &str) -> Option<String> {
+    marker.split_once('|').map(|(_, e)| e.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct OdItem {
+    #[serde(default)]
+    #[allow(dead_code)]
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    size: Option<i64>,
+    #[serde(rename = "eTag", default)]
+    e_tag: Option<String>,
+    #[serde(rename = "cTag", default)]
+    c_tag: Option<String>,
+    #[serde(rename = "file", default)]
+    #[allow(dead_code)]
+    file: Option<serde_json::Value>,
+    #[serde(rename = "folder", default)]
+    folder: Option<serde_json::Value>,
+}
+
+impl OdItem {
+    fn is_dir(&self) -> bool {
+        self.folder.is_some()
+    }
+
+    /// Stored marker is `"{cTag}|{eTag}"`: the cTag (content version, the LWW
+    /// comparison key) comes first and the eTag (immutable, for `If-Match`)
+    /// second. Both keep their original quoting so the eTag can be replayed
+    /// verbatim. Ordering the content version first means `Lww::decide`, which
+    /// compares the part before `|`, treats a metadata-only remote change as
+    /// "unchanged" and keeps the local copy.
+    fn marker(&self) -> Option<String> {
+        let c = self.c_tag.as_deref().unwrap_or("");
+        let e = self.e_tag.as_deref().unwrap_or("");
+        if c.is_empty() && e.is_empty() {
+            None
+        } else {
+            Some(format!("{c}|{e}"))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OdList {
+    #[serde(default)]
+    value: Vec<OdItem>,
+    #[serde(rename = "@odata.nextLink", default)]
+    next_link: Option<String>,
+}
+
+pub struct OneDriveConnector {
+    client: Client,
+    access_token: String,
+    base: String,
+}
+
+impl OneDriveConnector {
+    pub fn new(access_token: &str) -> Result<OneDriveConnector> {
+        if access_token.trim().is_empty() {
+            return Err(KdError::auth("OneDrive access token is empty"));
+        }
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        Ok(OneDriveConnector {
+            client,
+            access_token: access_token.to_string(),
+            base: ONEDRIVE_GRAPH.to_string(),
+        })
+    }
+
+    /// Test hook: point the connector at a fake Graph endpoint.
+    pub fn with_base(mut self, base: &str) -> OneDriveConnector {
+        self.base = base.trim_end_matches('/').to_string();
+        self
+    }
+
+    fn auth(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        request.bearer_auth(&self.access_token)
+    }
+
+    fn map_error(&self, status: StatusCode, what: &str) -> KdError {
+        if status == StatusCode::UNAUTHORIZED {
+            return KdError::auth(format!("{what}: access token expired"));
+        }
+        if status == StatusCode::FORBIDDEN {
+            return KdError::auth(format!("{what}: scope or permission denied"));
+        }
+        if status == StatusCode::NOT_FOUND {
+            return KdError::not_found(format!("{what}: not found"));
+        }
+        if status == StatusCode::PRECONDITION_FAILED || status == StatusCode::CONFLICT {
+            return KdError::stale(format!("{what}: version marker mismatch"));
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            return KdError::network(format!("{what}: server returned {status}"));
+        }
+        KdError::storage(format!("{what}: unexpected HTTP {status}"))
+    }
+
+    /// Build the Graph addressable path for an app-folder-relative path.
+    ///
+    /// Every segment is percent-encoded (Graph treats `#`/`?`/space as
+    /// fragment/query/separator otherwise); the `:/` … `:` delimiters stay
+    /// literal. `..` segments are rejected as defense-in-depth even though the
+    /// API boundary already normalizes paths.
+    fn item_path(&self, path: &str) -> Result<String> {
+        let clean = path.trim_matches('/');
+        if clean.split('/').any(|seg| seg == "..") {
+            return Err(KdError::invalid("path traversal is not allowed"));
+        }
+        if clean.is_empty() {
+            return Ok("special/approot".to_string());
+        }
+        let encoded: Vec<String> = clean
+            .split('/')
+            .map(|seg| utf8_percent_encode(seg, &ONEDRIVE_PATH_SET).to_string())
+            .collect();
+        Ok(format!("special/approot:/{}:", encoded.join("/")))
+    }
+}
+
+impl Connector for OneDriveConnector {
+    fn kind(&self) -> &'static str {
+        "onedrive"
+    }
+
+    fn probe(&self) -> Result<ProbeInfo> {
+        let response = self
+            .auth(self.client.get(format!("{}/me/drive/{}", self.base, self.item_path("")?)))
+            .send();
+        match response {
+            Ok(response) if response.status().is_success() => Ok(ProbeInfo {
+                kind: "onedrive".into(),
+                label: "Microsoft OneDrive".into(),
+                available: true,
+                detail: "authorized".into(),
+            }),
+            Ok(response) if response.status() == StatusCode::UNAUTHORIZED => Ok(ProbeInfo {
+                kind: "onedrive".into(),
+                label: "Microsoft OneDrive".into(),
+                available: false,
+                detail: "reachable; sign-in required".into(),
+            }),
+            Ok(response) => Ok(ProbeInfo {
+                kind: "onedrive".into(),
+                label: "Microsoft OneDrive".into(),
+                available: false,
+                detail: format!("server returned {}", response.status()),
+            }),
+            Err(err) => Ok(ProbeInfo {
+                kind: "onedrive".into(),
+                label: "Microsoft OneDrive".into(),
+                available: false,
+                detail: format!("unreachable: {err}"),
+            }),
+        }
+    }
+
+    fn list(&self, prefix: &str, cursor: Option<&str>) -> Result<Page> {
+        let prefix_clean = prefix.trim_matches('/');
+        let url = match cursor {
+            Some(link) => link.to_string(),
+            None => format!(
+                "{}/me/drive/{}/children",
+                self.base,
+                self.item_path(prefix_clean)?
+            ),
+        };
+        let response = self.auth(self.client.get(&url)).send()?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.map_error(status, "children.list"));
+        }
+        let list: OdList = response.json()?;
+        let entries = list
+            .value
+            .into_iter()
+            .map(|item| {
+                let name = item.name.clone().unwrap_or_default();
+                let path = if prefix_clean.is_empty() {
+                    name
+                } else {
+                    format!("{prefix_clean}/{name}")
+                };
+                RemoteEntry {
+                    path,
+                    marker: item.marker(),
+                    mtime: None,
+                    size: item.size.unwrap_or(0),
+                    is_dir: item.is_dir(),
+                }
+            })
+            .collect();
+        Ok(Page {
+            entries,
+            next: list.next_link,
+        })
+    }
+
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        let response = self
+            .auth(self.client.get(format!(
+                "{}/me/drive/{}/content",
+                self.base,
+                self.item_path(path)?
+            )))
+            .send()?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.map_error(status, "item.get(content)"));
+        }
+        Ok(response.bytes()?.to_vec())
+    }
+
+    fn write(&self, path: &str, bytes: &[u8], expect: Option<&str>) -> Result<Option<String>> {
+        if path.rsplit('/').next().unwrap_or(path).is_empty() {
+            return Err(KdError::invalid("OneDrive path has no file name"));
+        }
+        let mut request = self
+            .auth(self.client.put(format!(
+                "{}/me/drive/{}/content",
+                self.base,
+                self.item_path(path)?
+            )))
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes.to_vec());
+        if let Some(marker) = expect {
+            if let Some(etag) = onedrive_if_match(marker) {
+                request = request.header(reqwest::header::IF_MATCH, etag);
+            }
+        }
+        let response = request.send()?;
+        let status = response.status();
+        if status == StatusCode::PRECONDITION_FAILED {
+            return Err(KdError::stale(format!("{path}: remote changed")));
+        }
+        if !status.is_success() {
+            return Err(self.map_error(status, "item.put(content)"));
+        }
+        let item: OdItem = response.json()?;
+        Ok(item.marker())
+    }
+
+    fn delete(&self, path: &str, expect: Option<&str>) -> Result<()> {
+        let mut request = self.auth(self.client.delete(format!(
+            "{}/me/drive/{}",
+            self.base,
+            self.item_path(path)?
+        )));
+        if let Some(marker) = expect {
+            if let Some(etag) = onedrive_if_match(marker) {
+                request = request.header(reqwest::header::IF_MATCH, etag);
+            }
+        }
+        let response = request.send()?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        if status == StatusCode::PRECONDITION_FAILED {
+            return Err(KdError::stale(format!("{path}: remote changed")));
+        }
+        if !status.is_success() {
+            return Err(self.map_error(status, "item.delete"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod onedrive_tests {
+    use super::*;
+
+    #[test]
+    fn item_path_root_and_nested() {
+        let c = OneDriveConnector::new("tok").unwrap();
+        assert_eq!(c.item_path("").unwrap(), "special/approot");
+        assert_eq!(
+            c.item_path("notes/a.txt").unwrap(),
+            "special/approot:/notes/a.txt:"
+        );
+        assert_eq!(
+            c.item_path("/notes/").unwrap(),
+            "special/approot:/notes:"
+        );
+        // spaces and reserved chars are percent-encoded; delimiters stay literal
+        assert_eq!(
+            c.item_path("my file #1?.txt").unwrap(),
+            "special/approot:/my%20file%20%231%3F.txt:"
+        );
+        assert!(c.item_path("../escape").is_err());
+    }
+
+    #[test]
+    fn marker_is_composite_etag_then_ctag() {
+        let item = OdItem {
+            id: "1".into(),
+            name: Some("a.txt".into()),
+            size: Some(10),
+            e_tag: Some("\"e1\"".into()),
+            c_tag: Some("\"c1\"".into()),
+            file: Some(serde_json::Value::Null),
+            folder: None,
+        };
+        assert_eq!(item.marker(), Some("\"c1\"|\"e1\"".to_string()));
+        assert_eq!(
+            onedrive_if_match(&item.marker().unwrap()),
+            Some("\"e1\"".to_string())
+        );
+        let item2 = OdItem {
+            c_tag: None,
+            e_tag: Some("\"e2\"".into()),
+            ..item
+        };
+        assert_eq!(item2.marker(), Some("|\"e2\"".to_string()));
+        assert_eq!(
+            onedrive_if_match(&item2.marker().unwrap()),
+            Some("\"e2\"".to_string())
+        );
+    }
+}
+
 /// Descriptor lookup used by the chooser path.
 pub fn google_descriptor() -> Option<&'static KindInfo> {
     crate::connector::kind_info("google_drive")
+}
+
+/// Descriptor lookup used by the chooser path.
+pub fn onedrive_descriptor() -> Option<&'static KindInfo> {
+    crate::connector::kind_info("onedrive")
 }
 
 /// Serialize an OAuth credential for the secure store.

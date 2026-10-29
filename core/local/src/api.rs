@@ -1,7 +1,8 @@
 //! Public Rust API behind the C ABI: local-first operations, providers, vault.
 
 use crate::connector::cloud::{
-    authorize_url, exchange_code, google_client_id, parse_redirect, OAuthClientConfig, Pkce,
+    authorize_url, exchange_code, google_client_id, onedrive_client_id, parse_redirect,
+    OAuthClientConfig, OneDriveConnector, Pkce,
 };
 use crate::connector::webdav::WebDavConnector;
 use crate::connector::{kind_info, require_kind, Connector, KindInfo};
@@ -234,6 +235,7 @@ impl StorageClient {
         match request.kind.as_str() {
             "webdav" => self.connect_webdav(&request),
             "google_drive" => self.connect_google(&request),
+            "onedrive" => self.connect_onedrive(&request),
             other => Err(KdError::unavailable(format!(
                 "{other} is not implemented in this build"
             ))),
@@ -328,6 +330,40 @@ impl StorageClient {
         Ok(id)
     }
 
+    fn connect_onedrive(&self, request: &ConnectRequest) -> Result<String> {
+        let pending_ref = pending_oauth_ref("onedrive");
+        let from_memory = self
+            .pending_tokens
+            .lock()
+            .ok()
+            .and_then(|tokens| tokens.get("onedrive").cloned());
+        let credential = match from_memory {
+            Some(credential) => credential,
+            None => load_json::<OAuthCredential>(&*self.creds, &pending_ref)?.ok_or_else(|| {
+                KdError::auth("OneDrive has no tokens yet; run oauth_start then oauth_complete")
+            })?,
+        };
+        let connector = OneDriveConnector::new(&credential.access_token)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let cred_ref = format!("kd-{id}");
+        store_json(&*self.creds, &cred_ref, &credential)?;
+        let mut provider = ProviderConfig::new(
+            &id,
+            "onedrive",
+            request.label.as_deref().unwrap_or("Microsoft OneDrive"),
+            "pkce",
+            Some(cred_ref),
+        );
+        provider.status = PROVIDER_CONNECTED.to_string();
+        self.meta.upsert_provider(&provider)?;
+        let _ = self.creds.delete(&pending_ref);
+        if let Ok(mut tokens) = self.pending_tokens.lock() {
+            tokens.remove("onedrive");
+        }
+        self.sync.register_connector(&id, Arc::new(connector));
+        Ok(id)
+    }
+
     pub fn disconnect(&self, provider_id: &str) -> Result<()> {
         let provider = self
             .meta
@@ -343,23 +379,37 @@ impl StorageClient {
     }
 
     pub fn oauth_start(&self, kind: &str) -> Result<String> {
-        if kind != "google_drive" {
-            return Err(KdError::unavailable(format!(
-                "OAuth is not implemented for {kind} in this build"
-            )));
-        }
-        let client_id = google_client_id().ok_or_else(|| {
-            KdError::invalid(
-                "KYLINDRIVER_GOOGLE_CLIENT_ID is not configured; see the Google Drive guide in the engineering docs",
-            )
-        })?;
-        let config = OAuthClientConfig::google(&client_id);
+        let client_id = self.oauth_client_id(kind)?;
+        let config = self.oauth_config(kind, &client_id)?;
         let pkce = Pkce::generate();
         let url = authorize_url(&config, &pkce)?;
         if let Ok(mut pending) = self.pending_oauth.lock() {
             pending.insert(kind.to_string(), pkce);
         }
         Ok(url)
+    }
+
+    fn oauth_client_id(&self, kind: &str) -> Result<String> {
+        let resolved = match kind {
+            "google_drive" => google_client_id(),
+            "onedrive" => onedrive_client_id(),
+            _ => None,
+        };
+        resolved.ok_or_else(|| {
+            KdError::invalid(format!(
+                "OAuth is not configured for {kind}; set the matching KYLINDRIVER_*_CLIENT_ID"
+            ))
+        })
+    }
+
+    fn oauth_config(&self, kind: &str, client_id: &str) -> Result<OAuthClientConfig> {
+        match kind {
+            "google_drive" => Ok(OAuthClientConfig::google(client_id)),
+            "onedrive" => Ok(OAuthClientConfig::onedrive(client_id)),
+            _ => Err(KdError::unavailable(format!(
+                "OAuth is not implemented for {kind} in this build"
+            ))),
+        }
     }
 
     pub fn oauth_complete(&self, redirect_url: &str) -> Result<()> {
@@ -383,7 +433,7 @@ impl StorageClient {
                 && self
                     .pending_tokens
                     .lock()
-                    .map(|tokens| tokens.contains_key("google_drive"))
+                    .map(|tokens| !tokens.is_empty())
                     .unwrap_or(false)
             {
                 return Ok(());
@@ -399,9 +449,17 @@ impl StorageClient {
             .get(&kind)
             .cloned()
             .ok_or_else(|| KdError::auth("authorization state disappeared"))?;
-        let client_id = google_client_id()
-            .ok_or_else(|| KdError::invalid("KYLINDRIVER_GOOGLE_CLIENT_ID is not configured"))?;
-        let config = OAuthClientConfig::google(&client_id);
+        let client_id = match kind.as_str() {
+            "google_drive" => google_client_id(),
+            "onedrive" => onedrive_client_id(),
+            _ => None,
+        }
+        .ok_or_else(|| KdError::invalid("OAuth client id is not configured for this provider"))?;
+        let config = match kind.as_str() {
+            "google_drive" => OAuthClientConfig::google(&client_id),
+            "onedrive" => OAuthClientConfig::onedrive(&client_id),
+            _ => return Err(KdError::unavailable(format!("OAuth is not implemented for {kind}"))),
+        };
         let credential = exchange_code(&config, &pkce, &code)?;
         // Persist before returning: a crash between the redirect exchange and
         // `connect` must not lose the authorization.
@@ -517,7 +575,27 @@ impl StorageClient {
             .collect();
 
         if let Ok(connector) = self.sync.connector_for(provider_id) {
-            if let Ok(page) = connector.list(&normalized, None) {
+            // Walk every remote page; connectors return an opaque `next` cursor
+            // (OneDrive `@odata.nextLink`, Google `nextPageToken`) so listings
+            // with more items than a single page are not silently truncated.
+            let mut cursor: Option<String> = None;
+            let mut fetched = false;
+            loop {
+                let page = match connector.list(&normalized, cursor.as_deref()) {
+                    Ok(page) => page,
+                    Err(err) => {
+                        // A failure before any page means the remote is
+                        // unreachable or unauthorized — surface it instead of
+                        // hiding it behind local records only. Once at least one
+                        // page succeeded, tolerate a later-page error and return
+                        // what we already collected.
+                        if !fetched {
+                            return Err(err);
+                        }
+                        break;
+                    }
+                };
+                fetched = true;
                 for entry in page.entries.into_iter().filter(|e| !e.is_dir) {
                     // Remote names are untrusted: drop anything that is not a
                     // clean relative path instead of surfacing it to the host.
@@ -534,6 +612,10 @@ impl StorageClient {
                         });
                     }
                 }
+                let Some(next) = page.next else {
+                    break;
+                };
+                cursor = Some(next);
             }
         }
 

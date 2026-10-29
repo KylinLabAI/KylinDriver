@@ -66,8 +66,8 @@ pub const KINDS: [KindInfo; 5] = [
         label: "OneDrive",
         display_name: "Microsoft OneDrive",
         auth_kind: "pkce",
-        available: false,
-        detail: "not compiled into this build",
+        available: true,
+        detail: "Microsoft Graph, app-folder scope",
     },
     KindInfo {
         kind: "huawei_drive",
@@ -162,7 +162,11 @@ mod tests {
             assert!(kind_info(kind).is_some(), "missing {kind}");
         }
         assert!(kind_info("webdav").unwrap().available);
-        assert!(!kind_info("onedrive").unwrap().available);
+        assert!(kind_info("google_drive").unwrap().available);
+        assert!(kind_info("onedrive").unwrap().available);
+        // huawei_drive and icloud remain unavailable in this build.
+        assert!(!kind_info("huawei_drive").unwrap().available);
+        assert!(!kind_info("icloud").unwrap().available);
     }
 
     #[test]
