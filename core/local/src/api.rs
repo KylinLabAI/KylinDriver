@@ -4,6 +4,7 @@ use crate::connector::cloud::{
     authorize_url, exchange_code, google_client_id, onedrive_client_id, parse_redirect,
     OAuthClientConfig, OneDriveConnector, Pkce,
 };
+use crate::connector::huawei::{huawei_client_id, huawei_oauth_config, HuaweiDriveConnector};
 use crate::connector::webdav::WebDavConnector;
 use crate::connector::{kind_info, require_kind, Connector, KindInfo};
 #[cfg(not(target_arch = "wasm32"))]
@@ -236,6 +237,7 @@ impl StorageClient {
             "webdav" => self.connect_webdav(&request),
             "google_drive" => self.connect_google(&request),
             "onedrive" => self.connect_onedrive(&request),
+            "huawei_drive" => self.connect_huawei(&request),
             other => Err(KdError::unavailable(format!(
                 "{other} is not implemented in this build"
             ))),
@@ -364,6 +366,40 @@ impl StorageClient {
         Ok(id)
     }
 
+    fn connect_huawei(&self, request: &ConnectRequest) -> Result<String> {
+        let pending_ref = pending_oauth_ref("huawei_drive");
+        let from_memory = self
+            .pending_tokens
+            .lock()
+            .ok()
+            .and_then(|tokens| tokens.get("huawei_drive").cloned());
+        let credential = match from_memory {
+            Some(credential) => credential,
+            None => load_json::<OAuthCredential>(&*self.creds, &pending_ref)?.ok_or_else(|| {
+                KdError::auth("HUAWEI Drive has no tokens yet; run oauth_start then oauth_complete")
+            })?,
+        };
+        let connector = HuaweiDriveConnector::new(&credential.access_token)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let cred_ref = format!("kd-{id}");
+        store_json(&*self.creds, &cred_ref, &credential)?;
+        let mut provider = ProviderConfig::new(
+            &id,
+            "huawei_drive",
+            request.label.as_deref().unwrap_or("HUAWEI Drive"),
+            "pkce",
+            Some(cred_ref),
+        );
+        provider.status = PROVIDER_CONNECTED.to_string();
+        self.meta.upsert_provider(&provider)?;
+        let _ = self.creds.delete(&pending_ref);
+        if let Ok(mut tokens) = self.pending_tokens.lock() {
+            tokens.remove("huawei_drive");
+        }
+        self.sync.register_connector(&id, Arc::new(connector));
+        Ok(id)
+    }
+
     pub fn disconnect(&self, provider_id: &str) -> Result<()> {
         let provider = self
             .meta
@@ -393,6 +429,7 @@ impl StorageClient {
         let resolved = match kind {
             "google_drive" => google_client_id(),
             "onedrive" => onedrive_client_id(),
+            "huawei_drive" => huawei_client_id(),
             _ => None,
         };
         resolved.ok_or_else(|| {
@@ -406,6 +443,7 @@ impl StorageClient {
         match kind {
             "google_drive" => Ok(OAuthClientConfig::google(client_id)),
             "onedrive" => Ok(OAuthClientConfig::onedrive(client_id)),
+            "huawei_drive" => Ok(huawei_oauth_config(client_id)),
             _ => Err(KdError::unavailable(format!(
                 "OAuth is not implemented for {kind} in this build"
             ))),
@@ -449,17 +487,10 @@ impl StorageClient {
             .get(&kind)
             .cloned()
             .ok_or_else(|| KdError::auth("authorization state disappeared"))?;
-        let client_id = match kind.as_str() {
-            "google_drive" => google_client_id(),
-            "onedrive" => onedrive_client_id(),
-            _ => None,
-        }
-        .ok_or_else(|| KdError::invalid("OAuth client id is not configured for this provider"))?;
-        let config = match kind.as_str() {
-            "google_drive" => OAuthClientConfig::google(&client_id),
-            "onedrive" => OAuthClientConfig::onedrive(&client_id),
-            _ => return Err(KdError::unavailable(format!("OAuth is not implemented for {kind}"))),
-        };
+        // Reuse the same resolution as `oauth_start`, so a kind wired there can
+        // never fall through to a different client id or endpoint set here.
+        let client_id = self.oauth_client_id(&kind)?;
+        let config = self.oauth_config(&kind, &client_id)?;
         let credential = exchange_code(&config, &pkce, &code)?;
         // Persist before returning: a crash between the redirect exchange and
         // `connect` must not lose the authorization.

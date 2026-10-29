@@ -1,14 +1,15 @@
 //! End-to-end tests through the public Rust API, the connector trait, and the C ABI.
 //!
 //! These cover the behaviours that unit tests cannot: a real HTTP WebDAV round
-//! trip, local-first reads while offline, durable retry, LWW conflict
-//! resolution, vault sealing at the remote boundary, client isolation, and the
-//! two-call FFI buffer protocol.
+//! trip, a HUAWEI Drive Kit round trip, local-first reads while offline, durable
+//! retry, LWW conflict resolution, vault sealing at the remote boundary, client
+//! isolation, and the two-call FFI buffer protocol.
 
 mod common;
 
-use common::{FakeDav, MemoryConnector};
+use common::{FakeDav, FakeDriveKit, MemoryConnector};
 use kylindriver::api::{ClientConfig, ConnectRequest, StorageClient};
+use kylindriver::connector::huawei::HuaweiDriveConnector;
 use kylindriver::connector::webdav::WebDavConnector;
 use kylindriver::connector::Connector;
 use kylindriver::cred::{load_json, store_json, CredStore, MemoryCredStore, OAuthCredential};
@@ -862,4 +863,151 @@ fn google_token_refreshes_before_cached_connector_is_reused() {
     // A second resolution reuses the cached connector without another refresh.
     let _ = client.connector_for(&provider_id).unwrap();
     assert_eq!(tokens.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn huawei_drive_five_ops_against_fake_drive_kit() {
+    let kit = FakeDriveKit::start();
+    let connector = HuaweiDriveConnector::new("test-token")
+        .unwrap()
+        .with_base(kit.base_url());
+
+    // 1. probe
+    let info = connector.probe().unwrap();
+    assert!(info.available);
+    assert_eq!(info.kind, "huawei_drive");
+
+    // 2. write: creates the parent folders, then the file.
+    let marker = connector
+        .write("notes/a.txt", b"one", None)
+        .unwrap()
+        .expect("Drive Kit reports a revision token");
+    assert!(
+        marker.starts_with('e'),
+        "etag must win over the version counter, got {marker}"
+    );
+    assert_eq!(kit.bytes_named("a.txt").as_deref(), Some(&b"one"[..]));
+    // An unconditional first write carries no conditional header.
+    assert!(kit.if_match_headers().is_empty());
+
+    // 3. read
+    assert_eq!(connector.read("notes/a.txt").unwrap(), b"one");
+
+    // 4. list
+    let page = connector.list("notes", None).unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].path, "notes/a.txt");
+    assert_eq!(page.entries[0].marker.as_deref(), Some(marker.as_str()));
+    assert_eq!(page.entries[0].size, 3);
+    assert!(!page.entries[0].is_dir);
+
+    // 5. delete: a stale marker must not remove the remote object.
+    assert_eq!(
+        connector
+            .delete("notes/a.txt", Some("e1"))
+            .unwrap_err()
+            .code,
+        KdCode::Stale
+    );
+    assert!(kit.bytes_named("a.txt").is_some());
+    connector.delete("notes/a.txt", Some(&marker)).unwrap();
+    assert!(kit.bytes_named("a.txt").is_none());
+    // The marker is replayed as `If-Match` on the conditional delete.
+    assert_eq!(kit.if_match_headers(), vec![marker.clone()]);
+    assert_eq!(
+        connector.read("notes/a.txt").unwrap_err().code,
+        KdCode::NotFound
+    );
+
+    // Chunked uploads are not implemented yet, not silently faked here.
+    assert_eq!(
+        connector.begin_chunked("a.txt", 10).unwrap_err().code,
+        KdCode::Unsupported
+    );
+
+    let auth = kit.state.lock().unwrap().auth_headers.clone();
+    assert!(!auth.is_empty(), "connector must send the access token");
+    assert!(auth.iter().all(|header| header.starts_with("Bearer ")));
+}
+
+#[test]
+fn huawei_drive_conditional_write_rejection_is_stale() {
+    let kit = FakeDriveKit::start();
+    let connector = HuaweiDriveConnector::new("test-token")
+        .unwrap()
+        .with_base(kit.base_url());
+    let marker = connector.write("a.txt", b"one", None).unwrap().unwrap();
+
+    // A conditional update carries the marker, and the fake validates it.
+    let current = connector
+        .write("a.txt", b"two-a", Some(&marker))
+        .unwrap()
+        .unwrap();
+    assert_eq!(kit.if_match_headers(), vec![marker.clone()]);
+
+    // The server rejects a conditional write the client still considers current,
+    // so the stale error comes from the provider, not from the local pre-check.
+    kit.reject_conditional.store(true, Ordering::SeqCst);
+    let err = connector
+        .write("a.txt", b"three", Some(&current))
+        .unwrap_err();
+    assert_eq!(err.code, KdCode::Stale);
+    assert!(err.message.contains("during upload"), "{}", err.message);
+    // Delete enforces the same server-side guard.
+    assert_eq!(
+        connector.delete("a.txt", Some(&current)).unwrap_err().code,
+        KdCode::Stale
+    );
+    kit.reject_conditional.store(false, Ordering::SeqCst);
+    assert_eq!(connector.read("a.txt").unwrap(), b"two-a");
+}
+
+#[test]
+fn huawei_drive_list_follows_cursor_pages() {
+    let kit = FakeDriveKit::start();
+    kit.set_page_size(2);
+    let connector = HuaweiDriveConnector::new("test-token")
+        .unwrap()
+        .with_base(kit.base_url());
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        connector.write(name, name.as_bytes(), None).unwrap();
+    }
+
+    let first = connector.list("", None).unwrap();
+    assert_eq!(first.entries.len(), 2);
+    let cursor = first.next.clone().expect("a second page is pending");
+    let second = connector.list("", Some(&cursor)).unwrap();
+    assert_eq!(second.entries.len(), 1);
+    assert!(second.next.is_none());
+
+    // Rewriting a file that only exists on the second page must update it in
+    // place: `children` drains every page before deciding to create.
+    connector.write("c.txt", b"cc", None).unwrap();
+    assert_eq!(kit.count_named("c.txt"), 1);
+    assert_eq!(kit.bytes_named("c.txt").as_deref(), Some(&b"cc"[..]));
+}
+
+#[test]
+fn huawei_drive_probe_reports_unreachable_endpoint_honestly() {
+    let connector = HuaweiDriveConnector::new("test-token")
+        .unwrap()
+        .with_base("http://127.0.0.1:1");
+    let info = connector.probe().unwrap();
+    assert!(!info.available);
+    assert!(info.detail.starts_with("unreachable"), "{}", info.detail);
+}
+
+#[test]
+fn huawei_connect_without_pending_tokens_requires_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+    let err = client
+        .connect(ConnectRequest {
+            kind: "huawei_drive".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code, KdCode::AuthRequired);
+    // Nothing was persisted, so no half-connected provider is left behind.
+    assert!(client.meta().list_providers().unwrap().is_empty());
 }

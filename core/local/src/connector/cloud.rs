@@ -1,9 +1,9 @@
 //! OAuth2 PKCE core and the Google Drive connector (tech_design.md §3.5).
 //!
 //! The core is a public OAuth client: no client secret, S256 only, `state`
-//! round-trip, loopback or custom-scheme redirect. OneDrive and HUAWEI Drive
-//! share the same PKCE core; their REST connectors are not compiled into this
-//! build and are reported as unavailable by the registry.
+//! round-trip, loopback or custom-scheme redirect. Every cloud connector shares
+//! this PKCE core; Google Drive and OneDrive are implemented in this module and
+//! HUAWEI Drive in [`crate::connector::huawei`].
 
 use crate::connector::{Connector, KindInfo};
 use crate::cred::OAuthCredential;
@@ -11,12 +11,12 @@ use crate::error::{KdError, Result};
 use crate::model::{now_ms, ChunkSession, Page, ProbeInfo, RemoteEntry};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use rand::RngCore;
 use reqwest::blocking::Client;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use std::time::Duration;
 use url::Url;
 
@@ -690,7 +690,8 @@ impl Connector for GoogleDriveConnector {
 /// app's `/Apps/KylinDriver` folder; `special/approot` addresses that root and
 /// Graph auto-creates intermediate folders on upload. The connector only needs
 /// the bearer access token from the PKCE core.
-pub const ONEDRIVE_AUTHORIZE: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
+pub const ONEDRIVE_AUTHORIZE: &str =
+    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
 pub const ONEDRIVE_TOKEN: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
 pub const ONEDRIVE_SCOPE: &str = "Files.ReadWrite.AppFolder offline_access";
 pub const ONEDRIVE_GRAPH: &str = "https://graph.microsoft.com/v1.0";
@@ -843,7 +844,10 @@ impl Connector for OneDriveConnector {
 
     fn probe(&self) -> Result<ProbeInfo> {
         let response = self
-            .auth(self.client.get(format!("{}/me/drive/{}", self.base, self.item_path("")?)))
+            .auth(
+                self.client
+                    .get(format!("{}/me/drive/{}", self.base, self.item_path("")?)),
+            )
             .send();
         match response {
             Ok(response) if response.status().is_success() => Ok(ProbeInfo {
@@ -996,10 +1000,7 @@ mod onedrive_tests {
             c.item_path("notes/a.txt").unwrap(),
             "special/approot:/notes/a.txt:"
         );
-        assert_eq!(
-            c.item_path("/notes/").unwrap(),
-            "special/approot:/notes:"
-        );
+        assert_eq!(c.item_path("/notes/").unwrap(), "special/approot:/notes:");
         // spaces and reserved chars are percent-encoded; delimiters stay literal
         assert_eq!(
             c.item_path("my file #1?.txt").unwrap(),

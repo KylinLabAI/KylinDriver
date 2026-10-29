@@ -3,6 +3,7 @@
 //! Runs on one dedicated worker thread; no async runtime (tech_design.md §3.3/§4).
 
 use crate::connector::cloud::{refresh_access_token, GoogleDriveConnector, OAuthClientConfig};
+use crate::connector::huawei::HuaweiDriveConnector;
 use crate::connector::icloud::ICloudConnector;
 use crate::connector::webdav::WebDavConnector;
 use crate::connector::{Connector, UnavailableConnector};
@@ -243,8 +244,10 @@ impl SyncEngine {
     ///
     /// Google Drive tokens expire, so its expiry/refresh check runs *before*
     /// the cached-connector fast path: a long-running session must refresh, and
-    /// a refreshed token requires a new connector instance. Other connector
-    /// kinds have no expiring session state and keep the fast path.
+    /// a refreshed token requires a new connector instance. OneDrive and HUAWEI
+    /// Drive also hold expiring OAuth tokens, but their silent refresh is part of
+    /// the auth-renewal work (tech_design.md §5.3); until that lands an expired
+    /// token surfaces as `KD_E_AUTH_REQUIRED` and the host re-runs sign-in.
     pub fn connector_for(&self, provider_id: &str) -> Result<Arc<dyn Connector>> {
         let provider = self.meta.get_provider(provider_id)?.ok_or_else(|| {
             KdError::not_found(format!("provider {provider_id} is not configured"))
@@ -316,6 +319,16 @@ impl SyncEngine {
                     }
                 }
                 Arc::new(GoogleDriveConnector::new(&cred.access_token)?)
+            }
+            "huawei_drive" => {
+                let cred_ref = provider.cred_ref.as_deref().ok_or_else(|| {
+                    KdError::auth("HUAWEI Drive provider has no credential reference")
+                })?;
+                let cred: OAuthCredential =
+                    load_json(&*self.creds, cred_ref)?.ok_or_else(|| {
+                        KdError::auth("HUAWEI Drive tokens are missing from the secure store")
+                    })?;
+                Arc::new(HuaweiDriveConnector::new(&cred.access_token)?)
             }
             "icloud" => Arc::new(ICloudConnector::new()),
             other => {
