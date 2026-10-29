@@ -19,9 +19,9 @@ use kylindriver::logger::NullLogger;
 use kylindriver::meta::{MetaStore, SqliteStore};
 use kylindriver::model::{
     now_ms, ChunkSession, Lww, Page, ProbeInfo, ProviderConfig, QueueItem, Record, RemoteEntry,
-    Winner, OP_PUT, STATE_CLEAN,
+    StatusKind, Winner, OP_PUT, STATE_CLEAN,
 };
-use kylindriver::sync::{StatusHub, SyncEngine, SyncPolicy};
+use kylindriver::sync::{CollectingSink, StatusHub, SyncEngine, SyncPolicy};
 use std::ffi::CString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -148,6 +148,83 @@ fn local_first_put_get_works_while_offline() {
         .unwrap()
         .unwrap();
     assert_eq!(record.state, "local_dirty");
+}
+
+/// A connector whose remote listing always fails, like an unreachable drive.
+struct UnreachableConnector;
+
+impl Connector for UnreachableConnector {
+    fn kind(&self) -> &'static str {
+        "webdav"
+    }
+
+    fn probe(&self) -> kylindriver::error::Result<ProbeInfo> {
+        Ok(ProbeInfo {
+            kind: "webdav".into(),
+            label: "WebDAV".into(),
+            available: true,
+            detail: String::new(),
+        })
+    }
+
+    fn list(&self, _prefix: &str, _cursor: Option<&str>) -> kylindriver::error::Result<Page> {
+        Err(KdError::network("drive is unreachable"))
+    }
+
+    fn read(&self, _path: &str) -> kylindriver::error::Result<Vec<u8>> {
+        Err(KdError::network("drive is unreachable"))
+    }
+
+    fn write(
+        &self,
+        _path: &str,
+        _bytes: &[u8],
+        _expect: Option<&str>,
+    ) -> kylindriver::error::Result<Option<String>> {
+        Err(KdError::network("drive is unreachable"))
+    }
+
+    fn delete(&self, _path: &str, _expect: Option<&str>) -> kylindriver::error::Result<()> {
+        Err(KdError::network("drive is unreachable"))
+    }
+}
+
+/// ui_design.md §4.6: a failed pass must not leave `Syncing` as the retained
+/// event — the status card would then show progress that never finishes and
+/// drop the "Try again" affordance.
+#[test]
+fn failed_sync_pass_ends_with_a_terminal_status_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+    let provider = "p-unreachable";
+    add_provider(&client, provider, "webdav");
+    client
+        .sync_engine()
+        .register_connector(provider, Arc::new(UnreachableConnector));
+
+    let sink = Arc::new(CollectingSink::new());
+    client.status_hub().set_sink(Some(sink.clone()));
+
+    let err = client
+        .sync_engine()
+        .sync_pass(provider, false)
+        .expect_err("listing fails");
+    assert_eq!(err.code, KdCode::Network);
+
+    let events = sink.events();
+    assert!(
+        events.iter().any(|event| event.kind == StatusKind::Syncing),
+        "the pass announces progress before it fails: {events:?}"
+    );
+    let last = events.last().expect("status events");
+    assert_eq!(
+        last.kind,
+        StatusKind::Error,
+        "a failed pass must end with a terminal event: {events:?}"
+    );
+    assert_eq!(last.provider_id, provider);
+    assert_eq!(last.error_code, err.code.as_i32());
+    assert!(!last.message.is_empty());
 }
 
 #[test]

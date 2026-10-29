@@ -190,6 +190,22 @@ fn copy_text_out(value: &str, buf: *mut c_char, cap: u32, out_len: *mut u32) -> 
     KD_OK
 }
 
+/// Pack a core `StatusEvent` into the C layout. Used both by the synchronous
+/// `kd_status_cb` call and by [`kd_status_last`].
+fn pack_status_event(event: &StatusEvent) -> kd_status_event {
+    let mut raw = kd_status_event {
+        kind: event.kind as i32,
+        provider_id: [0; 64],
+        pending: event.pending,
+        total: event.total,
+        error_code: event.error_code,
+        message: [0; 256],
+    };
+    copy_cstr(&mut raw.provider_id, &event.provider_id);
+    copy_cstr(&mut raw.message, &event.message);
+    raw
+}
+
 struct FfiStatusSink {
     callback: extern "C" fn(*mut c_void, *const kd_status_event),
     user_data: *mut c_void,
@@ -200,16 +216,11 @@ unsafe impl Sync for FfiStatusSink {}
 
 impl StatusSink for FfiStatusSink {
     fn emit(&self, event: &StatusEvent) {
-        let mut raw = kd_status_event {
-            kind: event.kind as i32,
-            provider_id: [0; 64],
-            pending: event.pending,
-            total: event.total,
-            error_code: event.error_code,
-            message: [0; 256],
-        };
-        copy_cstr(&mut raw.provider_id, &event.provider_id);
-        copy_cstr(&mut raw.message, &event.message);
+        let raw = pack_status_event(event);
+        // NOTE: `&raw` is only valid for the duration of this call. A host that
+        // defers the callback (e.g. Dart `NativeCallable.listener`, which posts
+        // to an isolate event loop) must read the retained event via
+        // `kd_status_last` instead of dereferencing this pointer.
         (self.callback)(self.user_data, &raw);
     }
 }
@@ -345,7 +356,8 @@ pub unsafe extern "C" fn kd_provider_disconnect(
             Err(err) => Err(err),
         };
         // The handle is released on both paths: a failed removal must not leak
-        // it, and the host may still call kd_provider_free defensively.
+        // it. The host must drop its pointer either way — calling
+        // `kd_provider_free` afterwards would free the same box twice.
         drop(Box::from_raw(provider as *mut ProviderHandle));
         outcome
     })
@@ -601,6 +613,33 @@ pub unsafe extern "C" fn kd_status_unsubscribe(client: *mut kd_client) -> kd_res
     })
 }
 
+/// Copy the most recent status event into `out`.
+///
+/// Returns `KD_E_NOT_FOUND` when no event has fired yet. This is the safe way
+/// for an async host (Dart `NativeCallable.listener`) to observe events: the
+/// pointer passed to `kd_status_cb` is only valid during that callback, so the
+/// listener treats the callback as a wake-up and reads the event here, on its
+/// own thread, under the hub's lock.
+#[no_mangle]
+pub unsafe extern "C" fn kd_status_last(
+    client: *mut kd_client,
+    out: *mut kd_status_event,
+) -> kd_result {
+    guard(|| {
+        let client = client_ref(client)?;
+        if out.is_null() {
+            return Err(KdError::invalid("out is null"));
+        }
+        match client.status_hub().last() {
+            Some(event) => {
+                *out = pack_status_event(&event);
+                Ok(())
+            }
+            None => Err(KdError::not_found("no status event yet")),
+        }
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn kd_error_message(code: kd_result) -> *const c_char {
     error_message_ptr(code)
@@ -685,6 +724,76 @@ mod tests {
             .to_str()
             .unwrap();
         assert_eq!(kind, "webdav");
+
+        unsafe { kd_client_free(client) };
+    }
+
+    /// `kd_status_last` is the async-safe companion to `kd_status_cb`: it reads
+    /// the hub's retained event under its lock, so a deferred host (Dart
+    /// `NativeCallable.listener`) never touches a dead stack pointer.
+    #[test]
+    fn status_last_reports_retained_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = CString::new(dir.path().to_string_lossy().to_string()).unwrap();
+        let config = kd_client_config {
+            data_dir: data_dir.as_ptr(),
+            interval_ms: 0,
+            on_reconnect: true,
+            metered_ok: true,
+            log_level: 2,
+            logger: std::ptr::null_mut(),
+            kv_user: std::ptr::null_mut(),
+            kv_get: None,
+            kv_set: None,
+            kv_del: None,
+            kv_list: None,
+        };
+        let mut client: *mut kd_client = std::ptr::null_mut();
+        assert_eq!(unsafe { kd_client_new(&config, &mut client) }, KD_OK);
+
+        let mut out = kd_status_event {
+            kind: -1,
+            provider_id: [0; 64],
+            pending: 0,
+            total: 0,
+            error_code: 0,
+            message: [0; 256],
+        };
+        // No event yet.
+        assert_eq!(unsafe { kd_status_last(client, &mut out) }, KD_E_NOT_FOUND);
+        // Null out pointer.
+        assert_eq!(
+            unsafe { kd_status_last(client, std::ptr::null_mut()) },
+            KD_E_INVALID_ARG
+        );
+
+        // Emit exactly what the sync worker would.
+        let event = StatusEvent {
+            kind: StatusKind::Error,
+            provider_id: "webdav-1".into(),
+            pending: 3,
+            total: 7,
+            error_code: 6,
+            message: "network down".into(),
+        };
+        unsafe { client_ref(client) }
+            .unwrap()
+            .status_hub()
+            .emit(event);
+
+        assert_eq!(unsafe { kd_status_last(client, &mut out) }, KD_OK);
+        assert_eq!(out.kind, status_kind_code(StatusKind::Error));
+        assert_eq!(out.pending, 3);
+        assert_eq!(out.total, 7);
+        assert_eq!(out.error_code, 6);
+        let provider = unsafe { CStr::from_ptr(out.provider_id.as_ptr()) }
+            .to_str()
+            .unwrap();
+        assert_eq!(provider, "webdav-1");
+        let message = unsafe { CStr::from_ptr(out.message.as_ptr()) }
+            .to_str()
+            .unwrap();
+        assert_eq!(message, "network down");
 
         unsafe { kd_client_free(client) };
     }

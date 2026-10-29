@@ -354,14 +354,17 @@ class Provider:
         """Delete this provider's configuration and stored credentials."""
         if self._closed:
             raise RuntimeError("provider is closed")
-        self._client._check(
-            self._client._lib.kd_provider_disconnect(
-                self._client.handle, self._handle
-            ),
-            "provider_disconnect",
-        )
+        # kd_provider_disconnect frees the native handle on success *and* on
+        # failure, so drop our pointer before checking the result: otherwise a
+        # raise leaves a dangling handle for later calls and for close().
+        client_handle = self._client.handle  # raises before anything mutates
+        handle = self._handle
         self._handle = ctypes.c_void_p()
         self._closed = True
+        self._client._check(
+            self._client._lib.kd_provider_disconnect(client_handle, handle),
+            "provider_disconnect",
+        )
 
     def __enter__(self) -> "Provider":
         return self

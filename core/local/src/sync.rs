@@ -608,7 +608,36 @@ impl SyncEngine {
     }
 
     /// One sync pass for one provider: list remote, download changes, apply LWW.
+    ///
+    /// Every pass ends with a terminal status event: `Idle` on success (emitted
+    /// by the pass itself) or `Error`/`AuthRequired` here on failure. Without
+    /// the failure event the retained event would stay `Syncing`, so a host
+    /// reading it (see `kd_status_last`) would show progress that can never
+    /// finish and lose the retry affordance (ui_design.md §4.6).
     pub fn sync_pass(&self, provider_id: &str, restore_probe: bool) -> Result<()> {
+        match self.sync_pass_inner(provider_id, restore_probe) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let kind = if err.code == KdCode::AuthRequired {
+                    StatusKind::AuthRequired
+                } else {
+                    StatusKind::Error
+                };
+                self.logger.log(
+                    Level::Error,
+                    "sync",
+                    &format!("provider={provider_id} error={} {}", err.code, err.message),
+                );
+                self.emit(
+                    StatusEvent::new(kind, provider_id, 0, 0)
+                        .with_error(err.code.as_i32(), err.message.clone()),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    fn sync_pass_inner(&self, provider_id: &str, restore_probe: bool) -> Result<()> {
         let provider = self
             .meta
             .get_provider(provider_id)?
