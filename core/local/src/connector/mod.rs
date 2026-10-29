@@ -1,6 +1,7 @@
 //! Provider connectors behind one trait (tech_design.md §3.3).
 
 pub mod cloud;
+pub mod huawei;
 pub mod icloud;
 pub mod webdav;
 
@@ -74,8 +75,8 @@ pub const KINDS: [KindInfo; 5] = [
         label: "HUAWEI Drive",
         display_name: "HUAWEI Drive",
         auth_kind: "pkce",
-        available: false,
-        detail: "not compiled into this build",
+        available: true,
+        detail: "Drive Kit, HMS account sign-in",
     },
     KindInfo {
         kind: "icloud",
@@ -164,8 +165,8 @@ mod tests {
         assert!(kind_info("webdav").unwrap().available);
         assert!(kind_info("google_drive").unwrap().available);
         assert!(kind_info("onedrive").unwrap().available);
-        // huawei_drive and icloud remain unavailable in this build.
-        assert!(!kind_info("huawei_drive").unwrap().available);
+        assert!(kind_info("huawei_drive").unwrap().available);
+        // iCloud needs the Apple CloudKit bridge and stays unavailable here.
         assert!(!kind_info("icloud").unwrap().available);
     }
 

@@ -1,5 +1,5 @@
-//! Shared integration-test fixtures: a tiny WebDAV server and an in-memory
-//! connector that can simulate network failures.
+//! Shared integration-test fixtures: a tiny WebDAV server, a fake HUAWEI Drive
+//! Kit endpoint, and an in-memory connector that can simulate network failures.
 
 #![allow(dead_code)]
 
@@ -370,6 +370,345 @@ fn xml_escape(value: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// Drive Kit folder mime type, mirrored from the connector on purpose: the fake
+/// server must agree with the client about what a directory looks like.
+const KIT_FOLDER: &str = "application/vnd.huawei.drive.folder";
+
+/// One Drive Kit entry. Directories are entries with an empty body.
+#[derive(Debug, Clone)]
+pub struct KitEntry {
+    pub id: String,
+    pub name: String,
+    pub parent: String,
+    pub dir: bool,
+    pub bytes: Vec<u8>,
+    pub version: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct DriveKitState {
+    pub entries: Vec<KitEntry>,
+    pub seq: u64,
+    pub requests: Vec<String>,
+    pub auth_headers: Vec<String>,
+    /// Conditional headers sent by the client, in request order.
+    pub if_match: Vec<String>,
+    /// Page size the list endpoint enforces; 0 means "all children in one page".
+    pub page_size: usize,
+}
+
+/// A loopback Drive Kit v1 endpoint implementing exactly what the connector
+/// uses: `abouts`, `files.list` (paged), `files.create`, `files.get` (metadata
+/// and content), `files.update(content)` and `files.delete`.
+pub struct FakeDriveKit {
+    base_url: String,
+    pub state: Arc<Mutex<DriveKitState>>,
+    /// Answer every conditional write with 412, like a racing third-party write.
+    pub reject_conditional: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl FakeDriveKit {
+    pub fn start() -> FakeDriveKit {
+        let server = Server::http("127.0.0.1:0").expect("bind test Drive Kit server");
+        let port = server
+            .server_addr()
+            .to_ip()
+            .expect("tcp listener address")
+            .port();
+        let state = Arc::new(Mutex::new(DriveKitState::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reject_conditional = Arc::new(AtomicBool::new(false));
+
+        let thread_state = state.clone();
+        let thread_stop = stop.clone();
+        let thread_reject = reject_conditional.clone();
+        let handle = thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match server.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Some(request)) => handle_kit_request(request, &thread_state, &thread_reject),
+                    Ok(None) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        FakeDriveKit {
+            base_url: format!("http://127.0.0.1:{port}/api/drive/v1"),
+            state,
+            reject_conditional,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn set_page_size(&self, size: usize) {
+        self.state.lock().unwrap().page_size = size;
+    }
+
+    pub fn entry_named(&self, name: &str) -> Option<KitEntry> {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .cloned()
+    }
+
+    pub fn count_named(&self, name: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|entry| entry.name == name)
+            .count()
+    }
+
+    pub fn bytes_named(&self, name: &str) -> Option<Vec<u8>> {
+        self.entry_named(name).map(|entry| entry.bytes)
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.state.lock().unwrap().requests.len()
+    }
+
+    /// Every `If-Match` value the client sent, in request order.
+    pub fn if_match_headers(&self) -> Vec<String> {
+        self.state.lock().unwrap().if_match.clone()
+    }
+}
+
+impl Drop for FakeDriveKit {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_kit_request(
+    mut request: tiny_http::Request,
+    state: &Arc<Mutex<DriveKitState>>,
+    reject_conditional: &Arc<AtomicBool>,
+) {
+    let method = request.method().as_str().to_string();
+    let raw_url = request.url().to_string();
+    let (path, query) = match raw_url.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (raw_url.clone(), String::new()),
+    };
+    let if_match = request
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("If-Match"))
+        .map(|h| h.value.as_str().to_string());
+
+    {
+        let mut state = state.lock().unwrap();
+        state.requests.push(format!("{method} {path}"));
+        if let Some(header) = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Authorization"))
+        {
+            state.auth_headers.push(header.value.as_str().to_string());
+        }
+        if let Some(revision) = if_match.clone() {
+            state.if_match.push(revision);
+        }
+    }
+
+    let Some(rest) = path.strip_prefix("/api/drive/v1") else {
+        let _ = request.respond(Response::empty(StatusCode(404)));
+        return;
+    };
+
+    match (method.as_str(), rest) {
+        ("GET", "/abouts") => {
+            let body = serde_json::json!({"user": {"displayName": "Test User"}});
+            let _ = request.respond(kit_json_response(200, &body.to_string()));
+        }
+        ("GET", "/files") => {
+            let parent = kit_param(&query, "parentId").unwrap_or_else(|| "root".to_string());
+            let offset: usize = kit_param(&query, "cursor")
+                .and_then(|cursor| cursor.parse().ok())
+                .unwrap_or(0);
+            let body = {
+                let state = state.lock().unwrap();
+                let children: Vec<&KitEntry> = state
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.parent == parent)
+                    .collect();
+                let limit = if state.page_size == 0 {
+                    children.len()
+                } else {
+                    state.page_size
+                };
+                let end = (offset + limit).min(children.len());
+                let slice: &[&KitEntry] = if offset < children.len() {
+                    &children[offset..end]
+                } else {
+                    &[]
+                };
+                let files: Vec<serde_json::Value> = slice.iter().map(|e| kit_json(e)).collect();
+                let mut page = serde_json::json!({"files": files});
+                if end < children.len() {
+                    page["nextCursor"] = serde_json::Value::String(end.to_string());
+                }
+                page.to_string()
+            };
+            let _ = request.respond(kit_json_response(200, &body));
+        }
+        ("POST", "/files") => {
+            let mut raw = Vec::new();
+            let _ = request.as_reader().read_to_end(&mut raw);
+            let Ok(body) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+                let _ = request.respond(Response::empty(StatusCode(400)));
+                return;
+            };
+            let name = body
+                .get("fileName")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let parent = body
+                .get("parentFolder")
+                .and_then(|value| value.as_array())
+                .and_then(|folders| folders.first())
+                .and_then(|value| value.as_str())
+                .unwrap_or("root")
+                .to_string();
+            let dir = body.get("mimeType").and_then(|value| value.as_str()) == Some(KIT_FOLDER);
+            let payload = {
+                let mut state = state.lock().unwrap();
+                state.seq += 1;
+                let entry = KitEntry {
+                    id: format!("f{}", state.seq),
+                    name,
+                    parent,
+                    dir,
+                    bytes: Vec::new(),
+                    version: 1,
+                };
+                let payload = kit_json(&entry).to_string();
+                state.entries.push(entry);
+                payload
+            };
+            let _ = request.respond(kit_json_response(200, &payload));
+        }
+        ("GET", rest) if rest.starts_with("/files/") => {
+            let id = rest.trim_start_matches("/files/").to_string();
+            let entry = state
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .cloned();
+            let Some(entry) = entry else {
+                let _ = request.respond(Response::empty(StatusCode(404)));
+                return;
+            };
+            if kit_param(&query, "form").as_deref() == Some("content") {
+                let response = Response::from_data(entry.bytes)
+                    .with_status_code(StatusCode(200))
+                    .with_header(
+                        Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..])
+                            .unwrap(),
+                    );
+                let _ = request.respond(response);
+            } else {
+                let _ = request.respond(kit_json_response(200, &kit_json(&entry).to_string()));
+            }
+        }
+        ("POST", rest) if rest.starts_with("/files/") => {
+            let id = rest.trim_start_matches("/files/").to_string();
+            let mut raw = Vec::new();
+            let _ = request.as_reader().read_to_end(&mut raw);
+            let reject = reject_conditional.load(Ordering::SeqCst);
+            let mut state = state.lock().unwrap();
+            let Some(pos) = state.entries.iter().position(|entry| entry.id == id) else {
+                drop(state);
+                let _ = request.respond(Response::empty(StatusCode(404)));
+                return;
+            };
+            let current = kit_etag(state.entries[pos].version);
+            if reject || if_match.as_deref().is_some_and(|tag| tag != current) {
+                drop(state);
+                let _ = request.respond(Response::empty(StatusCode(412)));
+                return;
+            }
+            state.entries[pos].bytes = raw;
+            state.entries[pos].version += 1;
+            let payload = kit_json(&state.entries[pos]).to_string();
+            drop(state);
+            let _ = request.respond(kit_json_response(200, &payload));
+        }
+        ("DELETE", rest) if rest.starts_with("/files/") => {
+            let id = rest.trim_start_matches("/files/").to_string();
+            let reject = reject_conditional.load(Ordering::SeqCst);
+            let mut state = state.lock().unwrap();
+            let Some(pos) = state.entries.iter().position(|entry| entry.id == id) else {
+                drop(state);
+                let _ = request.respond(Response::empty(StatusCode(404)));
+                return;
+            };
+            let current = kit_etag(state.entries[pos].version);
+            if reject || if_match.as_deref().is_some_and(|tag| tag != current) {
+                drop(state);
+                let _ = request.respond(Response::empty(StatusCode(412)));
+                return;
+            }
+            state.entries.remove(pos);
+            drop(state);
+            let _ = request.respond(Response::empty(StatusCode(204)));
+        }
+        _ => {
+            let _ = request.respond(Response::empty(StatusCode(405)));
+        }
+    }
+}
+
+fn kit_json(entry: &KitEntry) -> serde_json::Value {
+    // `etag` and `version` deliberately differ so a test can prove which field
+    // the connector treats as the revision marker.
+    serde_json::json!({
+        "id": entry.id,
+        "fileName": entry.name,
+        "mimeType": if entry.dir { KIT_FOLDER } else { "application/octet-stream" },
+        "size": entry.bytes.len(),
+        "version": format!("v{}", entry.version),
+        "etag": kit_etag(entry.version),
+    })
+}
+
+fn kit_etag(version: u64) -> String {
+    format!("e{version}")
+}
+
+fn kit_json_response(status: u16, body: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_string(body)
+        .with_status_code(StatusCode(status))
+        .with_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
+}
+
+fn kit_param(query: &str, name: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| decode_percent(value))
 }
 
 /// In-memory connector with controllable write failures.
