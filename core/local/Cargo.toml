@@ -11,6 +11,13 @@ build = "build.rs"
 name = "kylindriver"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
+[features]
+default = []
+# Link the Swift CloudKit bridge into Apple binaries (core/native/icloud).
+# Enabled by `scripts/build.py build --with-icloud-bridge`; off by default so
+# non-Apple builds and the default test gate never need the Swift toolchain.
+icloud-bridge = []
+
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "json"] }

@@ -7,9 +7,10 @@
 
 mod common;
 
-use common::{FakeDav, FakeDriveKit, MemoryConnector};
+use common::{FakeCloudKit, FakeDav, FakeDriveKit, MemoryConnector};
 use kylindriver::api::{ClientConfig, ConnectRequest, StorageClient};
 use kylindriver::connector::huawei::HuaweiDriveConnector;
+use kylindriver::connector::icloud::ICloudConnector;
 use kylindriver::connector::webdav::WebDavConnector;
 use kylindriver::connector::Connector;
 use kylindriver::cred::{load_json, store_json, CredStore, MemoryCredStore, OAuthCredential};
@@ -17,8 +18,8 @@ use kylindriver::error::{KdCode, KdError, KD_E_BUFFER_TOO_SMALL, KD_E_INVALID_AR
 use kylindriver::logger::NullLogger;
 use kylindriver::meta::{MetaStore, SqliteStore};
 use kylindriver::model::{
-    now_ms, ChunkSession, Page, ProbeInfo, ProviderConfig, QueueItem, Record, RemoteEntry, OP_PUT,
-    STATE_CLEAN,
+    now_ms, ChunkSession, Lww, Page, ProbeInfo, ProviderConfig, QueueItem, Record, RemoteEntry,
+    Winner, OP_PUT, STATE_CLEAN,
 };
 use kylindriver::sync::{StatusHub, SyncEngine, SyncPolicy};
 use std::ffi::CString;
@@ -1010,4 +1011,242 @@ fn huawei_connect_without_pending_tokens_requires_sign_in() {
     assert_eq!(err.code, KdCode::AuthRequired);
     // Nothing was persisted, so no half-connected provider is left behind.
     assert!(client.meta().list_providers().unwrap().is_empty());
+}
+
+#[test]
+fn icloud_connector_drives_the_bridge_protocol() {
+    let bridge = Arc::new(FakeCloudKit::new());
+    let connector = ICloudConnector::with_transport(bridge.clone());
+
+    // 1. probe: the bridge answers with the container it is bound to.
+    let info = connector.probe().unwrap();
+    assert!(info.available);
+    assert!(info.detail.contains("iCloud"), "{}", info.detail);
+
+    // 2. write: the bridge answers with a composite "{key}|{change tag}" marker,
+    // because CloudKit's bare change tag carries no ordering the kernel can use.
+    let marker = connector
+        .write("notes/a.txt", b"one", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(marker, bridge.marker_of("notes/a.txt").unwrap());
+    let (key, tag) = marker.split_once('|').expect("composite marker");
+    assert!(
+        !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit()),
+        "the ordering key must be the server timestamp, got {marker}"
+    );
+    assert!(!tag.is_empty());
+    assert_eq!(bridge.bytes_of("notes/a.txt").as_deref(), Some(&b"one"[..]));
+
+    // 3. read
+    assert_eq!(connector.read("notes/a.txt").unwrap(), b"one");
+
+    // 4. list: CloudKit has no folders, so entries are flat records.
+    let page = connector.list("notes", None).unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].path, "notes/a.txt");
+    assert_eq!(page.entries[0].marker.as_deref(), Some(marker.as_str()));
+    assert_eq!(page.entries[0].size, 3);
+    assert!(!page.entries[0].is_dir);
+
+    // A marker the container no longer carries must not overwrite the record.
+    let err = connector
+        .write("notes/a.txt", b"two", Some("1790000000000|nosuchtag"))
+        .unwrap_err();
+    assert_eq!(err.code, KdCode::Stale);
+    assert_eq!(connector.read("notes/a.txt").unwrap(), b"one");
+
+    // Only the tag guards the write: a stale-looking key is still accepted when
+    // the tag matches, so a re-ordered clock cannot break optimistic writes.
+    let replay = format!("1|{}", marker.split_once('|').unwrap().1);
+    let next = connector
+        .write("notes/a.txt", b"two", Some(&replay))
+        .unwrap()
+        .unwrap();
+    assert_ne!(next, marker);
+    assert_eq!(bridge.bytes_of("notes/a.txt").as_deref(), Some(&b"two"[..]));
+
+    // 5. delete: guarded by the change tag, then idempotent without one.
+    assert_eq!(
+        connector
+            .delete("notes/a.txt", Some(&marker))
+            .unwrap_err()
+            .code,
+        KdCode::Stale
+    );
+    connector.delete("notes/a.txt", Some(&next)).unwrap();
+    assert_eq!(
+        connector.read("notes/a.txt").unwrap_err().code,
+        KdCode::NotFound
+    );
+    connector.delete("notes/a.txt", None).unwrap();
+    // A gone record is the requested end state, so even a stale `expect` deletes
+    // cleanly rather than dead-lettering — the same 404 -> Ok rule WebDAV obeys.
+    connector.delete("notes/a.txt", Some(&next)).unwrap();
+
+    // One bridge call per operation, in order — the boundary is not batched.
+    assert_eq!(
+        bridge.ops(),
+        vec![
+            "probe", "write", "read", "list", "write", "read", "write", "delete", "delete", "read",
+            "delete", "delete"
+        ]
+    );
+}
+
+#[test]
+fn icloud_list_walks_bridge_cursor_pages() {
+    let bridge = Arc::new(FakeCloudKit::new());
+    bridge.set_page_size(2);
+    let connector = ICloudConnector::with_transport(bridge.clone());
+    for name in ["notes/a.txt", "notes/b.txt", "notes/c.txt", "notes.txt"] {
+        connector.write(name, name.as_bytes(), None).unwrap();
+    }
+
+    let first = connector.list("notes", None).unwrap();
+    assert_eq!(first.entries.len(), 2);
+    let cursor = first.next.clone().expect("a second page is pending");
+    // CloudKit's continuation is opaque, so the fake must not hand out an offset
+    // a test could decode — that would leave the connector's pass-through
+    // unproven against a real provider.
+    assert!(
+        cursor.parse::<usize>().is_err(),
+        "the list cursor must be opaque, got {cursor}"
+    );
+    let second = connector.list("notes", Some(&cursor)).unwrap();
+    assert_eq!(second.entries.len(), 1);
+    assert!(second.next.is_none());
+    assert_eq!(second.entries[0].path, "notes/c.txt");
+
+    // A prefix names a folder, so the sibling file "notes.txt" is not inside it.
+    bridge.set_page_size(0);
+    let scoped: Vec<String> = connector
+        .list("notes", None)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect();
+    assert_eq!(scoped, ["notes/a.txt", "notes/b.txt", "notes/c.txt"]);
+    assert_eq!(connector.list("", None).unwrap().entries.len(), 4);
+}
+
+/// CloudKit's `recordChangeTag` carries no ordering, so the bridge must prefix the
+/// marker with a key the kernel can rank; otherwise every iCloud conflict is a
+/// coin flip that can silently drop either side's edits.
+#[test]
+fn icloud_marker_orders_by_its_key_not_by_the_change_tag() {
+    let bridge = Arc::new(FakeCloudKit::new());
+    let connector = ICloudConnector::with_transport(bridge.clone());
+    let older = connector.write("a.txt", b"one", None).unwrap().unwrap();
+    let newer = connector
+        .write("a.txt", b"two", Some(&older))
+        .unwrap()
+        .unwrap();
+
+    let (old_key, old_tag) = older.split_once('|').expect("composite marker");
+    let (new_key, new_tag) = newer.split_once('|').expect("composite marker");
+    assert!(new_key > old_key, "the ordering key must advance");
+    assert_ne!(new_tag, old_tag, "the container issues a fresh tag");
+    let (old_tag, new_key) = (old_tag.to_string(), new_key.to_string());
+
+    let mut local = Record::new_local("p-icloud", "a.txt", "blob", 3);
+    local.remote_marker = Some(older);
+    let decide = |marker: String| {
+        Lww::decide(
+            &local,
+            &RemoteEntry {
+                path: "a.txt".into(),
+                marker: Some(marker),
+                mtime: None,
+                size: 3,
+                is_dir: false,
+            },
+        )
+    };
+    assert_eq!(decide(newer), Winner::Remote);
+    // The decision depends only on the key: the same version reported with the
+    // earlier tag still wins, which is what keeps an unordered token harmless.
+    assert_eq!(decide(format!("{new_key}|{old_tag}")), Winner::Remote);
+}
+
+#[test]
+fn icloud_provider_syncs_through_the_registered_connector() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+    let provider = "p-icloud";
+    add_provider(&client, provider, "icloud");
+    let bridge = Arc::new(FakeCloudKit::new());
+    client.sync_engine().register_connector(
+        provider,
+        Arc::new(ICloudConnector::with_transport(bridge.clone())),
+    );
+
+    client.put(provider, "notes/a.txt", b"local bytes").unwrap();
+    assert_eq!(client.get(provider, "notes/a.txt").unwrap(), b"local bytes");
+    wait_for("write flushed", || {
+        let _ = client.sync_engine().flush_all();
+        client.queue_stats().unwrap().0 == 0
+    });
+
+    assert_eq!(
+        bridge.bytes_of("notes/a.txt").as_deref(),
+        Some(&b"local bytes"[..])
+    );
+    let record = client
+        .meta()
+        .get_record(provider, "notes/a.txt")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, STATE_CLEAN);
+    assert_eq!(
+        record.remote_marker.as_deref(),
+        bridge.marker_of("notes/a.txt").as_deref()
+    );
+
+    client.delete(provider, "notes/a.txt").unwrap();
+    wait_for("delete flushed", || {
+        let _ = client.sync_engine().flush_all();
+        client.queue_stats().unwrap().0 == 0
+    });
+    assert!(bridge.bytes_of("notes/a.txt").is_none());
+}
+
+#[test]
+fn icloud_without_the_bridge_is_honest_and_connect_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+
+    // This test binary has no linked CloudKit bridge, so the row stays hidden.
+    let probe = client.probe("icloud").unwrap();
+    assert!(!probe.available);
+    assert!(probe.detail.contains("CloudKit"), "{}", probe.detail);
+
+    let err = client
+        .connect(ConnectRequest {
+            kind: "icloud".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code, KdCode::ProviderUnavailable);
+    assert!(client.meta().list_providers().unwrap().is_empty());
+}
+
+/// Compiled only into Apple builds that link the Swift bridge
+/// (`--features icloud-bridge`): proves the real Rust↔Swift boundary answers with
+/// a typed verdict instead of trapping when no container is entitled.
+#[cfg(all(feature = "icloud-bridge", target_vendor = "apple"))]
+#[test]
+fn icloud_linked_bridge_answers_with_a_typed_verdict() {
+    assert!(kylindriver::connector::icloud::bridge_linked());
+    let probe = ICloudConnector::new().probe().unwrap();
+    assert!(
+        !probe.available,
+        "an unentitled binary must not claim iCloud availability"
+    );
+    assert!(probe.detail.contains("CloudKit"), "{}", probe.detail);
+    assert_eq!(
+        ICloudConnector::new().read("a.txt").unwrap_err().code,
+        KdCode::ProviderUnavailable
+    );
 }

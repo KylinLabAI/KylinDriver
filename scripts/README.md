@@ -25,6 +25,16 @@ python scripts/build.py package          # test, then build/<os-arch>/
 python scripts/build.py publish --version v0.1.0-rc1
 ```
 
+`build --with-icloud-bridge` / `package --with-icloud-bridge` / `publish
+--with-icloud-bridge` additionally link the Swift CloudKit bridge
+(`core/native/icloud/`) into the binary, which is what an iOS/macOS release
+ships; it requires a macOS host with `swiftc` and is refused everywhere else.
+Both default to off so the standard gate and non-Apple builds never need the
+Swift toolchain — without the bridge the iCloud provider reports
+`KD_E_PROVIDER_UNAVAILABLE` and the chooser hides it. `package
+--with-icloud-bridge` runs the suite twice (default, then `--features
+icloud-bridge`) so the linked configuration is tested, not just built.
+
 `build` compiles the release profile by default because every packaged artifact
 is a release artifact; pass `--debug` for a fast local build. `package` runs the
 full test gate first — `--skip-tests` exists only for local iteration and CI

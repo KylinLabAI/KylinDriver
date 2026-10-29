@@ -106,6 +106,22 @@ class E2ECore(unittest.TestCase):
             client.probe("dropbox")
         self.assertEqual(caught.exception.name, "KD_E_INVALID_ARG")
 
+    # -- E2E-CONNECT-5 (feature: provider-connect) ---------------------------
+
+    def test_icloud_without_a_linked_bridge_refuses_connect(self) -> None:
+        """TASK-206: a binary without the CloudKit bridge never pretends to store."""
+        client = self.client("connect-icloud")
+        with self.assertRaises(KylinDriverError) as caught:
+            client.connect("icloud", label="iCloud")
+        self.assertEqual(caught.exception.code, 4, "KD_E_PROVIDER_UNAVAILABLE")
+
+        # The refusal is honest and explained, and it happens before anything is
+        # persisted — no provider row, no queued work, no partial state.
+        probe = client.probe("icloud")
+        self.assertFalse(probe["available"], probe["detail"])
+        self.assertIn("cloudkit", probe["detail"].lower())
+        self.assertEqual(client.queue_stats()[0], 0)
+
     # -- E2E-CONNECT-2 / -3 / -4 (feature: provider-connect) ----------------
 
     def test_webdav_connect_flow_saves_data_remotely(self) -> None:

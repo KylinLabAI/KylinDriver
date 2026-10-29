@@ -96,6 +96,28 @@ pub fn require_kind(kind: &str) -> Result<&'static KindInfo> {
     kind_info(kind).ok_or_else(|| KdError::invalid(format!("unknown provider kind: {kind}")))
 }
 
+/// Availability this binary can actually offer for `kind`.
+///
+/// Every kind is decided at build time, except iCloud: its bridge must be linked
+/// into the binary *and* the host app must hold the container entitlement, both
+/// runtime properties (tech_design.md §3.6). `None` means the registry flag is
+/// the answer; `Some` is a live probe that overrides it.
+pub fn runtime_probe(kind: &str) -> Option<ProbeInfo> {
+    match kind {
+        "icloud" => Some(
+            icloud::ICloudConnector::new()
+                .probe()
+                .unwrap_or_else(|err| ProbeInfo {
+                    kind: "icloud".into(),
+                    label: icloud::ICLOUD_LABEL.into(),
+                    available: false,
+                    detail: err.message,
+                }),
+        ),
+        _ => None,
+    }
+}
+
 /// A connector for a provider kind that this build does not ship. Every
 /// operation returns a typed error instead of silently degrading.
 pub struct UnavailableConnector {
