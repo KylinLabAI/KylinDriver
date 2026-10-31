@@ -1,0 +1,119 @@
+# .woodpecker/ci-macos.yaml
+#
+# KylinDriver SDK — PRE-RELEASE (vX.Y.Z-rcN): the macOS BUILDER workflow.
+# Generated per skill app-ci-workflow-creator (references/woodpecker-ci.yaml),
+# adapted from the fleet-proven KylinLogger set (same build.py contract).
+#
+# The pre-release pipeline is THREE files, because ONE `.woodpecker/<name>.yaml`
+# file is exactly ONE workflow (named after the file) and `labels:` is a
+# workflow-level key — so per-OS fan-out means one file per OS:
+#   ci-macos.yaml   (this file)  darwin/amd64   core (x64+arm64) + every -any binding
+#   ci-windows.yaml              windows/amd64  windows-x64 core + ohos-arm64 + linux-x64 (WSL2)
+#   ci-hub.yaml                  linux/amd64    gathers the bridge + publishes
+# Their order is enforced by the WORKFLOW-level `depends_on:` in ci-hub.yaml (file names).
+# The official (non-rc `v*`) release-* track is provisioned separately when the
+# first official release is cut.
+#
+# Pre-release policy: KylinArtifacts ONLY (internal QA channel) — never a
+# GitHub/Gitee release on the -rc path. `publish` attaches --release-type itself
+# (non-official for -rcN); the caller never passes it (Engine §4.4).
+#
+# ── Backend notes (this fork: self-hosted agents, LOCAL backend) ────────────────
+# * image: the local backend EXECUTES `image` — it IS the step's shell. Use `bash`
+#   (mac/linux) / `cmd` (windows); a container tag such as `alpine` fails with
+#   "exec: alpine: executable file not found".
+# * OS routing: the WORKFLOW-level `labels: { platform: <os>/<arch> }` map ONLY,
+#   holding the EXACT values the agents advertise: darwin/amd64, windows/amd64,
+#   linux/amd64. A step has no `labels:`; a step-level `platform:` is dropped.
+# * Build-host topology (Engine §3.1 woodpecker-ci policy, derived from the fleet):
+#     - macOS agent (darwin/amd64): darwin-arm64 + darwin-x64 native cores, ios-arm64
+#       + android-arm64 slices, and EVERY `-<language>-any` binding (dart · node→ts ·
+#       js-lite→wasm+ts · python · kotlin→kotlin+java · go · swift). This host carries
+#       all the toolchains (cargo, python3, node/npm via nvm, dart, JDK+kotlinc, go,
+#       swift) — per user-config/woodpecker-info.md §4.
+#     - windows agent (windows/amd64): windows-x64 native core + ohos-arm64 (the OHOS
+#       SDK is Windows-only on this fleet) + linux-x64 built inside WSL2.
+#     - linux agent (linux/amd64): HUB ONLY — never compiles (no cargo/node/npm).
+# * MANUAL-TRIGGER SAFE (Rule 22 — no forge webhook): `when.event: [tag, manual]`;
+#   version from RELEASE_TAG (manual) / CI_COMMIT_TAG (tag). The -rc/official split
+#   is enforced TWICE: by the scheduling `when.evaluate` gate and by the in-script
+#   guard at the top of the step.
+# * Rule 0: every build/test/package/publish step is ONE call to scripts/build.py.
+# * This workflow needs NO secret: it only builds and pushes to the guest Samba share.
+# * KylinDriver consumes no Kylin SDK (it IS a producer) — no kyart materialization
+#   step here, unlike KylinLogger's ci-macos.
+labels: { platform: darwin/amd64 }
+when:
+  event: [ tag, manual ]
+  # when-level gate: a pre-release run (manual with RELEASE_TAG=vX.Y.Z-rcN, or that tag)
+  # schedules ONLY the ci-* files — the official release-* track is not even listed.
+  # Plain expr-lang over the pipeline variables. A raw dollar-brace sequence INSIDE
+  # `evaluate:` breaks the config — never write one there.
+  evaluate: '(RELEASE_TAG + CI_COMMIT_TAG) contains "-rc"'
+steps:
+  # ─── macOS agent: test + both darwin cores + every -any binding + mobile slices ──
+  - name: build-macos
+    image: bash
+    environment:
+      PRODUCT: kylindriver
+      SCRIPT: scripts/build.py
+      # ABSOLUTE NDK root: explicit, because the local backend repoints HOME
+      # for a step (woodpecker-info §3 — never a ~ lookup).
+      ANDROID_NDK_HOME: '/Users/kylin/Library/Android/sdk/ndk/28.2.13676358'
+    commands:
+      - export TAG="${RELEASE_TAG:-${CI_COMMIT_TAG}}"
+      # Pre-release guard: the ci-* track is for -rc PRE-RELEASES only; an official
+      # vX.Y.Z belongs to the release-* track. `$${...}` is escaped so the parse-time
+      # variable substitution cannot blank it out (Rule 22).
+      - |
+        case "$${RELEASE_TAG}$${CI_COMMIT_TAG}" in
+          *-rc*) :;;
+          *) echo "official tag $${RELEASE_TAG}$${CI_COMMIT_TAG}: ci-macos skipped (use the release-* track)."; exit 0;;
+        esac
+      # js-lite compiles the core to wasm32-unknown-unknown — add the std target
+      # (the default toolchain ships only the host target).
+      - rustup target add wasm32-unknown-unknown
+      # smoke + conformance for every language this agent hosts. `--lang` is EXPLICIT:
+      # the script defaults to `all`, and under `--strict` an absent toolchain is FATAL.
+      # The union across the two builders covers every binding the repo declares.
+      - python3 "$SCRIPT" test --lang rust,dart,swift,kotlin,node,js-lite,python,go --version "$TAG" --strict
+      # darwin-arm64: the native core PLUS every `-any` binding (platform-independent;
+      # `package` copies each into the single delivery staging root build/dist/).
+      - python3 "$SCRIPT" build --platform darwin-arm64 --lang rust,dart,swift,kotlin,node,js-lite,python,go --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" package --platform darwin-arm64 --version "$TAG" --allow-cross --strict
+      # darwin-x64: the core only (the bindings above are already staged; `--lang rust`
+      # keeps this row from re-emitting the identical `-any` filenames).
+      - python3 "$SCRIPT" build --platform darwin-x64 --lang rust --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" package --platform darwin-x64 --version "$TAG" --allow-cross --strict
+      # ── Mobile slices the default release matrix requires (Engine §3) ─────────
+      # ios-arm64: staticlib slice, cross-built from this macOS agent.
+      - python3 "$SCRIPT" build --platform ios-arm64 --lang rust --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" package --platform ios-arm64 --version "$TAG" --allow-cross --strict
+      # android-arm64: NDK. build.py HARD-FAILS without cargo-ndk + ANDROID_NDK_HOME, so
+      # provision both (ANDROID_NDK_HOME comes from `environment:` — never a ~/$HOME lookup).
+      - cargo ndk --version >/dev/null 2>&1 || cargo install cargo-ndk
+      - rustup target add aarch64-linux-android
+      - python3 "$SCRIPT" build --platform android-arm64 --lang rust --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" package --platform android-arm64 --version "$TAG" --allow-cross --strict
+      - ls -l build/dist/
+      # push delivery staging to the zero-credential Samba bridge (guest mount).
+      # /tmp survives between workflows on the local backend, so drop a stale mount
+      # point first — otherwise mount_smbfs fails with "already mounted".
+      - umount /tmp/km-art 2>/dev/null || true
+      - mkdir -p /tmp/km-art && mount_smbfs //guest@192.168.3.158/artifacts /tmp/km-art
+      # repo-scoped run key: CI_PIPELINE_NUMBER is a PER-REPO counter.
+      - SHARE_KEY="$CI_REPO_OWNER-$CI_REPO_NAME/$CI_PIPELINE_NUMBER"
+      - DEST="/tmp/km-art/$SHARE_KEY/macos"
+      # wipe FIRST: this push replaces this run's macos/ level, never a merge.
+      - rm -rf "$DEST"
+      # macOS rsync 2.6.9 has no --mkpath — create the multi-level parents on the share.
+      - mkdir -p "$DEST/dist" "/tmp/km-art/$SHARE_KEY/_meta"
+      - rsync -a --prune-empty-dirs build/dist/ "$DEST/dist/"
+      # provenance stamp the hub verifies before it copies anything.
+      - |
+        { echo "repo=$CI_REPO";            echo "owner=$CI_REPO_OWNER"
+          echo "name=$CI_REPO_NAME";       echo "number=$CI_PIPELINE_NUMBER"
+          echo "sha=$CI_COMMIT_SHA";       echo "tag=$TAG"
+          echo "event=$CI_PIPELINE_EVENT"; echo "os=macos"
+        } > "/tmp/km-art/$SHARE_KEY/_meta/macos.txt"
+      - umount /tmp/km-art || true

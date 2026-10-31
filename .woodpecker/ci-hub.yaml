@@ -1,0 +1,121 @@
+# .woodpecker/ci-hub.yaml
+#
+# KylinDriver SDK — PRE-RELEASE (vX.Y.Z-rcN): the Linux HUB workflow (gather + publish).
+# Generated per skill app-ci-workflow-creator (references/woodpecker-ci.yaml),
+# adapted from the fleet-proven KylinLogger set (same build.py contract).
+# Sibling files (one workflow per file — see the notes at the top of ci-macos.yaml):
+#   ci-macos.yaml    darwin/amd64
+#   ci-windows.yaml  windows/amd64
+#   ci-hub.yaml      (this file)  linux/amd64
+#
+# ── Backend notes (this fork: self-hosted agents, LOCAL backend) ────────────────
+# * image: the local backend EXECUTES `image` — it IS the step's shell (`bash` here).
+# * OS routing: the WORKFLOW-level `labels: { platform: linux/amd64 }` map ONLY.
+# * Ordering: the WORKFLOW-level `depends_on:` below lists the other FILES' names.
+# * Secrets: `from_secret`, per step. The hub needs GH_CI_PUBLIC_TOKEN (kyart uploads
+#   the store's GitHub-mirror release assets) and GITEE_RELEASE_TOKEN (the store's
+#   Gitee primary is PRIVATE: the hub clones it and pushes the `<product>-v<version>`
+#   tag + manifest.json back). A top-level `secrets:` list is NOT part of the schema.
+#   Both secrets exist at the GLOBAL tier and allow the `manual` event.
+# * MANUAL-TRIGGER SAFE (Rule 22 — no forge webhook): `when.event: [tag, manual]`.
+# * The hub NEVER compiles and holds NO compiler / build toolchain. It only gathers
+#   the builders' delivery staging and runs the single publish endpoint. No assembly
+#   step: every `-<language>-any` binding is already staged by the macOS agent.
+# * KylinDriver consumes no Kylin SDK (it IS a producer).
+labels: { platform: linux/amd64 }
+depends_on: [ ci-macos, ci-windows ]
+when:
+  event: [ tag, manual ]
+  # when-level gate: a pre-release run schedules ONLY the ci-* files.
+  # Plain expr-lang over the pipeline variables; never a raw dollar-brace sequence here.
+  evaluate: '(RELEASE_TAG + CI_COMMIT_TAG) contains "-rc"'
+steps:
+  # ─── Linux HUB — gather the bridge + publish to KylinArtifacts (internal QA only) ──
+  - name: publish-hub
+    image: bash
+    environment:
+      PRODUCT: kylindriver
+      SCRIPT: scripts/build.py
+      KYLINARTIFACTS_VERSION: master
+      KYLINARTIFACTS_DIR: /tmp/kylinartifacts
+      # kyart's transport reads GITHUB_TOKEN for the store's GitHub-mirror release assets
+      GH_CI_PUBLIC_TOKEN:
+        from_secret: GH_CI_PUBLIC_TOKEN
+      # The store's Gitee primary is PRIVATE: the hub must clone it and push the
+      # `<product>-v<version>` tag + manifest.json back, so this step needs a Gitee
+      # token with push rights to KylinLab/KylinArtifacts.
+      GITEE_RELEASE_TOKEN:
+        from_secret: GITEE_RELEASE_TOKEN
+    commands:
+      - export TAG="${RELEASE_TAG:-${CI_COMMIT_TAG}}"
+      # Gitee git access via git's env-config: (1) empty http(s).proxy — this host's
+      # global socks5 proxy breaks git's GnuTLS handshake to gitee.com; and (2)
+      # url.<token>@gitee.com/.insteadOf — authenticates the plain https URLs the
+      # tooling builds. The local backend repoints HOME, so no user-level git config
+      # is read here — this block is the only place the credentials can come from.
+      - export GIT_CONFIG_COUNT=3
+      - export GIT_CONFIG_KEY_0="http.proxy"
+      - export GIT_CONFIG_VALUE_0=""
+      - export GIT_CONFIG_KEY_1="https.proxy"
+      - export GIT_CONFIG_VALUE_1=""
+      - export GIT_CONFIG_KEY_2="url.https://oauth2:$${GITEE_RELEASE_TOKEN}@gitee.com/.insteadOf"
+      - export GIT_CONFIG_VALUE_2="https://gitee.com/"
+      # Pre-release guard: the ci-* track is for -rc PRE-RELEASES only.
+      - |
+        case "$${RELEASE_TAG}$${CI_COMMIT_TAG}" in
+          *-rc*) :;;
+          *) echo "official tag $${RELEASE_TAG}$${CI_COMMIT_TAG}: ci-hub skipped (use the release-* track)."; exit 0;;
+        esac
+      # The hub runs ON the share host, so it reads the Samba share's SERVER path
+      # directly — NOT /srv/artifacts (does not exist here); smb.conf `path =` is
+      # /home/kylinlab/woodpecker/artifacts.
+      - set -e
+      # the SAME repo-scoped run key the builders used — the hub derives it from its own env
+      - BRIDGE="/home/kylinlab/woodpecker/artifacts/$CI_REPO_OWNER-$CI_REPO_NAME/$CI_PIPELINE_NUMBER"
+      # PROVENANCE FIRST: another repo (or a stale run) can leave a full, non-empty
+      # <os>/dist behind for THIS number — without this check the hub would copy a
+      # foreign repo's files and publish them.
+      - |
+        for d in macos windows; do
+          meta="$BRIDGE/_meta/$d.txt"
+          if [ ! -f "$meta" ]; then
+            echo "ERROR: missing $meta - the $d builder did not stamp this run"
+            exit 1
+          fi
+          # the Windows builder's `echo` writes CRLF: normalize before comparing
+          norm="$(tr -d '\r' < "$meta")"
+          for kv in "repo=$CI_REPO" "number=$CI_PIPELINE_NUMBER" "sha=$CI_COMMIT_SHA"; do
+            if ! printf '%s\n' "$norm" | grep -qxF "$kv"; then
+              echo "ERROR: $meta does not belong to this run (expected '$kv'):"
+              sed 's/^/    /' "$meta"
+              exit 1
+            fi
+          done
+        done
+      # fail loudly on a missing OR EMPTY builder dir.
+      - |
+        for d in macos windows; do
+          if [ ! -d "$BRIDGE/$d/dist" ]; then
+            echo "ERROR: missing $BRIDGE/$d/dist - the $d builder did not push to the bridge share"
+            exit 1
+          fi
+          if [ -z "$(ls -A "$BRIDGE/$d/dist")" ]; then
+            echo "ERROR: $BRIDGE/$d/dist is EMPTY - the $d builder pushed nothing"
+            exit 1
+          fi
+        done
+      - mkdir -p build/dist
+      - cp -r "$BRIDGE/macos/dist/." build/dist/
+      - cp -r "$BRIDGE/windows/dist/." build/dist/
+      - ls -l build/dist/
+      # KylinArtifacts tooling (kyart.py) — cloned outside the worktree. Idempotent:
+      # /tmp survives between workflows, so a stale checkout is removed first.
+      - rm -rf "$KYLINARTIFACTS_DIR"
+      - git clone --depth 1 --branch "$KYLINARTIFACTS_VERSION" https://gitee.com/KylinLab/KylinArtifacts.git "$KYLINARTIFACTS_DIR"
+      # kyart publish needs a GitHub token for the store's mirror-release assets
+      - export GITHUB_TOKEN="$GH_CI_PUBLIC_TOKEN"
+      # thin caller: the script owns publish + release-type (derived from -rcN);
+      # the caller NEVER passes --release-type (Engine §4.4 / PackageConfig §8).
+      # Do NOT pre-create the store mirror release: kyart creates it anchored on the
+      # tag ref its ensure_owned_tag() waits for.
+      - python3 "$SCRIPT" publish --version "$TAG" --strict

@@ -1,0 +1,112 @@
+# .woodpecker/ci-windows.yaml
+#
+# KylinDriver SDK — PRE-RELEASE (vX.Y.Z-rcN): the Windows BUILDER workflow.
+# Generated per skill app-ci-workflow-creator (references/woodpecker-ci.yaml),
+# adapted from the fleet-proven KylinLogger set (same build.py contract).
+# Sibling files (one workflow per file — see the notes at the top of ci-macos.yaml):
+#   ci-macos.yaml    darwin/amd64   cores (x64+arm64) + every -any binding + mobile slices
+#   ci-windows.yaml  (this file)    windows/amd64  windows-x64 core + ohos-arm64 + linux-x64 (WSL2)
+#   ci-hub.yaml      linux/amd64    (depends_on: [ ci-macos, ci-windows ])
+#
+# ── Backend notes (this fork: self-hosted agents, LOCAL backend) ────────────────
+# * image: the local backend EXECUTES `image` — it IS the step's shell. Windows
+#   uses `cmd` (`alpine` would fail with "exec: alpine: executable file not found").
+# * OS routing: the WORKFLOW-level `labels: { platform: windows/amd64 }` map ONLY.
+# * This host builds the Windows core, the OHOS slice (the DevEco OHOS SDK is
+#   Windows-only on this fleet) and NOTHING platform-independent: every
+#   `-<language>-any` binding is produced once, by ci-macos (one host per file, Rule 15).
+# * MANUAL-TRIGGER SAFE (Rule 22 — no forge webhook): `when.event: [tag, manual]`;
+#   version from RELEASE_TAG (manual) / CI_COMMIT_TAG (tag). The -rc/official split is
+#   enforced TWICE: by the scheduling `when.evaluate` gate and by the in-script guard.
+# * Rule 0: every build/test/package/publish step is ONE call to scripts/build.py.
+# * KylinDriver consumes no Kylin SDK (it IS a producer) — no kyart materialization step.
+labels: { platform: windows/amd64 }
+when:
+  event: [ tag, manual ]
+  # when-level gate: a pre-release run schedules ONLY the ci-* files.
+  # Plain expr-lang over the pipeline variables; never a raw dollar-brace sequence here.
+  evaluate: '(RELEASE_TAG + CI_COMMIT_TAG) contains "-rc"'
+steps:
+  # ─── Windows agent: windows-x64 + ohos-arm64 + linux-x64 (WSL2) ──────────────
+  - name: build-windows
+    image: cmd
+    environment:
+      PRODUCT: kylindriver
+      SCRIPT: scripts/build.py
+      OHOS_SDK_ROOT: 'C:\Users\kylin\dev-tools\ohos-sdk'
+    commands:
+      - set "TAG=%RELEASE_TAG%"
+      - if "%TAG%"=="" set "TAG=%CI_COMMIT_TAG%"
+      # Pre-release guard: the ci-* track is for -rc PRE-RELEASES only; an official
+      # vX.Y.Z belongs to the release-* track.
+      # Two cmd gotchas this form avoids (both verified on the Windows agent):
+      #  * `%A%%B%:search=%` does NOT do substring replacement — bind the
+      #    concatenation to ONE variable first; `%VAR:str=%` then works.
+      #  * `if ""=="" ...` errors, so `x` is prefixed to keep the comparison non-empty.
+      # Paren-free single-command `if`s: the local backend runs a cmd step from a
+      # generated .cmd file (batch semantics), where `... ^& exit /b 0` inside `( )`
+      # would only echo the text instead of exiting.
+      - set "REL=x%RELEASE_TAG%%CI_COMMIT_TAG%"
+      - if "%REL:-rc=%"=="%REL%" echo official tag %RELEASE_TAG%%CI_COMMIT_TAG% - ci-windows skipped, use the release-* track
+      - if "%REL:-rc=%"=="%REL%" exit /b 0
+      # smoke + conformance for every language this agent GENUINELY hosts — verified in
+      # user-config/woodpecker-info.md §4: rust (cargo/MSVC), python (3.14), kotlin (JDK 21;
+      # --lang kotlin compiles/verifies the JVM binding, ScriptContract §3.1). node/dart/go/
+      # swift/js-lite are deliberately NOT listed: they come only from the launcher's
+      # inherited %PATH% (a DevEco node 18 paired with an npm 11 that rejects it, a dart with
+      # no PUB_HOSTED_URL mirror) so --strict would fail — the union across the two builders
+      # still covers every declared binding (ci-macos runs them all).
+      - python %SCRIPT% test --lang rust,python,kotlin --version "%TAG%" --strict
+      # Windows native core (cdylib + staticlib + the C header).
+      - python %SCRIPT% build --platform windows-x64 --lang rust --version "%TAG%" --allow-cross --strict
+      - python %SCRIPT% package --platform windows-x64 --version "%TAG%" --allow-cross --strict
+      # ohos-arm64: the DevEco OHOS SDK is Windows-only, so this slice is built HERE
+      # (the macOS host has no OHOS sysroot). The in-repo script derives CC/AR/LINKER
+      # from OHOS_SDK_ROOT (skill Rule 23.2); OHOS_SDK_ROOT comes from `environment:`
+      # — never a ~/$HOME lookup (the local backend repoints HOME for a step).
+      - rustup target add aarch64-unknown-linux-ohos
+      - python %SCRIPT% build --platform ohos-arm64 --lang rust --version "%TAG%" --allow-cross --strict
+      - python %SCRIPT% package --platform ohos-arm64 --version "%TAG%" --allow-cross --strict
+      # Linux (x64) is built HERE, inside WSL2 — a real Linux environment, so it is a
+      # NATIVE build (no cross linker). Two agent-side facts make it work:
+      #   1) the distro carries the toolchain (cargo/rustup + gcc + python3 — verified);
+      #   2) crates.io is unreachable from this LAN, but the Windows `cargo` steps above
+      #      already populated build/.cache/cargo inside THIS checkout, and WSL reaches
+      #      the same directory through /mnt/c — no downloads needed.
+      # `wsl --cd "%CD%"` pins WSL's cwd to the Windows checkout (cmd expands %CD%).
+      - wsl --cd "%CD%" bash -lc "python3 %SCRIPT% test --lang rust --version %TAG% --strict"
+      - wsl --cd "%CD%" bash -lc "python3 %SCRIPT% build --platform linux-x64 --lang rust --version %TAG% --allow-cross --strict"
+      - wsl --cd "%CD%" bash -lc "python3 %SCRIPT% package --platform linux-x64 --version %TAG% --allow-cross --strict"
+      - dir build\dist
+      # Bridge push. The UNC prefix is assembled from a variable ON PURPOSE — the
+      # rewrite happens BEFORE YAML parsing (builder.go applies `metadata.EnvVarSubst`
+      # to the RAW file text), and drone/envsubst drops a backslash whose NEXT rune is
+      # a slash or another backslash. `%BS%%BS%` contains no backslash characters in
+      # the source at all, so nothing can eat it. (`$$` -> `$` is the same rule.)
+      # robocopy exit codes 0-7 are success (1 = files copied); only >= 8 is an error.
+      # Every tolerated line is wrapped in a child shell: the local backend appends
+      # `if not %ERRORLEVEL% == 0 exit %ERRORLEVEL%` after EVERY command of a `cmd` step.
+      # `if errorlevel N` (no `%`) is evaluated at RUN time, so the >= 8 check sees
+      # robocopy's real code.
+      - set "BS=\"
+      # repo-scoped run key: CI_PIPELINE_NUMBER is a PER-REPO counter.
+      - set "KEY=%CI_REPO_OWNER%-%CI_REPO_NAME%\%CI_PIPELINE_NUMBER%"
+      - set "ROOT=%BS%%BS%192.168.3.158%BS%artifacts%BS%%KEY%"
+      - set "SDIR=%ROOT%\windows"
+      - set "DEST=%SDIR%\dist"
+      - set "META=%ROOT%\_meta"
+      # wipe FIRST: this push replaces this run's windows/ level, never a merge.
+      - cmd /c "if exist %SDIR% rmdir /s /q %SDIR% & exit /b 0"
+      - cmd /c "if not exist %DEST% mkdir %DEST% & exit /b 0"
+      - cmd /c "robocopy build\dist %DEST% /e /nfl /ndl & if errorlevel 8 exit /b 1 & exit /b 0"
+      # provenance stamp the hub verifies before it copies anything. Redirection comes
+      # FIRST so the value carries no trailing space; the first line truncates, the rest append.
+      - cmd /c "if not exist %META% mkdir %META% & exit /b 0"
+      - '>  "%META%\windows.txt" echo repo=%CI_REPO%'
+      - '>> "%META%\windows.txt" echo owner=%CI_REPO_OWNER%'
+      - '>> "%META%\windows.txt" echo name=%CI_REPO_NAME%'
+      - '>> "%META%\windows.txt" echo number=%CI_PIPELINE_NUMBER%'
+      - '>> "%META%\windows.txt" echo sha=%CI_COMMIT_SHA%'
+      - '>> "%META%\windows.txt" echo tag=%TAG%'
+      - '>> "%META%\windows.txt" echo event=%CI_PIPELINE_EVENT%'
+      - '>> "%META%\windows.txt" echo os=windows'
