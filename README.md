@@ -58,7 +58,7 @@ leaves the device, so the storage provider only ever sees ciphertext.
 | Build a Flutter/Dart app | `wrappers/dart` | FFI binding + chooser/status UI bindings |
 | Build a native Apple app | `wrappers/swift` | Swift Package over the dylib, including the iCloud bridge |
 | Build an Android or JVM app | `wrappers/kotlin` | JNI binding |
-| Build a Node.js / Electron app | `wrappers/node` | napi-rs package |
+| Build a Node.js / Electron app | `wrappers/node` | N-API binding over the dylib |
 | Build for the web | `wrappers/js-lite` | wasm-bindgen build of the core |
 | Build a Python service or tool | `wrappers/python` | `ctypes` binding |
 | Build a Go service | `wrappers/go` | `cgo` binding |

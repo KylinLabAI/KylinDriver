@@ -10,7 +10,7 @@ conflict, or crypto logic.
 | `dart/` | Flutter / Dart | pub.dev package |
 | `swift/` | iOS / macOS | Swift Package |
 | `kotlin/` | Android / JVM | Maven artifact |
-| `node/` | Node.js / Electron | npm package (napi-rs) |
+| `node/` | Node.js / Electron | npm package (N-API over the dylib) |
 | `js-lite/` | Web / WASM | npm package (wasm-bindgen) |
 | `python/` | CPython | Python package (`ctypes`) |
 | `go/` | Go hosts | Go module (`cgo`) |
