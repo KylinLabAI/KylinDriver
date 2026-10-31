@@ -50,13 +50,14 @@ steps:
       - if "%REL:-rc=%"=="%REL%" echo official tag %RELEASE_TAG%%CI_COMMIT_TAG% - ci-windows skipped, use the release-* track
       - if "%REL:-rc=%"=="%REL%" exit /b 0
       # smoke + conformance for every language this agent GENUINELY hosts — verified in
-      # user-config/woodpecker-info.md §4: rust (cargo/MSVC), python (3.14), kotlin (JDK 21;
-      # --lang kotlin compiles/verifies the JVM binding, ScriptContract §3.1). node/dart/go/
-      # swift/js-lite are deliberately NOT listed: they come only from the launcher's
-      # inherited %PATH% (a DevEco node 18 paired with an npm 11 that rejects it, a dart with
-      # no PUB_HOSTED_URL mirror) so --strict would fail — the union across the two builders
+      # user-config/woodpecker-info.md §4 and corrected by pipeline #1: the host has JDK 21
+      # but NO kotlinc, so `--lang kotlin` is FATAL under --strict — kotlin tests come from
+      # ci-macos. Listed here: rust (cargo/MSVC), python (3.14). node/dart/go/swift/js-lite
+      # are deliberately NOT listed either: they come only from the launcher's inherited
+      # %PATH% (a DevEco node 18 paired with an npm 11 that rejects it, a dart with no
+      # PUB_HOSTED_URL mirror) so --strict would fail — the union across the two builders
       # still covers every declared binding (ci-macos runs them all).
-      - python %SCRIPT% test --lang rust,python,kotlin --version "%TAG%" --strict
+      - python %SCRIPT% test --lang rust,python --version "%TAG%" --strict
       # Windows native core (cdylib + staticlib + the C header).
       - python %SCRIPT% build --platform windows-x64 --lang rust --version "%TAG%" --allow-cross --strict
       - python %SCRIPT% package --platform windows-x64 --version "%TAG%" --allow-cross --strict
