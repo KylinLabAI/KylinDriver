@@ -11,13 +11,12 @@ Always through the unified entry point, always against the **packaged**
 artifact (ta_plan.md: never a locally rebuilt build-tree binary):
 
 ```bash
-python scripts/build.py package   # emits build/<os-arch>/ + the header
-python scripts/build.py e2e       # runs this suite against that package
+python scripts/build.py test --lang rust   # builds, packages, then runs this suite
 ```
 
-CI does exactly this on the pre-release tag matrix (`ci.yml`). A run without
-`build/<os-arch>/` fails with an actionable message; `--skip-packaged-check`
-exists only for local debugging.
+CI does exactly this on the pre-release tag matrix (`ci.yml`). The suite needs
+the staged package (under `build/<platform>/<config>/`); when it is missing the
+run fails with an actionable message — there is no skip switch.
 
 ## Layout
 
@@ -51,8 +50,8 @@ the doc repo for the per-case table.
 
 ## Rules encoded in the suite
 
-- The library is loaded from `build/<os-arch>/` (packaged), pinned through
-  `KYLINDRIVER_LIBRARY` by `build.py e2e`.
+- The library is loaded from `build/<platform>/<config>/lib/` (packaged), pinned
+  through `KYLINDRIVER_LIBRARY` by `build.py test`.
 - Credentials stay in the in-memory store (`KYLINDRIVER_CRED_STORE=memory`) —
   CI runners have no OS secure store.
 - All runtime output lands in `%TEMP%/KylinDriver/e2e/`, never in the repo.

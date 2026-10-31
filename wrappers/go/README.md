@@ -28,7 +28,8 @@ os-arch binaries, and a pure-Go wrapper would have to reimplement the ABI.
 - Go 1.22 or newer with `CGO_ENABLED=1` and a working C toolchain.
 - The core artifacts, produced by the repo build entry:
   `build/include/kylindriver.h` and
-  `target/release/libkylindriver.{dylib,so}`.
+  `build/<os-arch>/<config>/lib/libkylindriver.{dylib,so}` (the packaged
+  `lib/` directory is the same place). Point `CGO_LDFLAGS` at that `lib/`.
 
 `test.sh` runs `python3 scripts/build.py build` once when either artifact is
 missing, and exports `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` so the test binary

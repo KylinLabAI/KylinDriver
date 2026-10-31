@@ -7,7 +7,7 @@ import PackageDescription
 //
 // The package deliberately does NOT link the dylib at build time: it loads it
 // at run time (see Abi.swift) so that a host can ship the prebuilt binary from
-// `build/<os-arch>/` and keep its own copy up to date, exactly like the Dart
+// `build/<os-arch>/<config>/lib/` and keep its own copy up to date, exactly like the Dart
 // and Python wrappers. Linking would also force `unsafeFlags` linker paths on
 // every consumer, which SPM refuses for packages consumed as a dependency.
 let package = Package(

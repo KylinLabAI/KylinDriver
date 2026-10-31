@@ -2,7 +2,7 @@ package kylindriver
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../build/include
-#cgo LDFLAGS: -L${SRCDIR}/../../target/release -L${SRCDIR}/../../target/debug -lkylindriver
+#cgo LDFLAGS: -lkylindriver
 #include <stdlib.h>
 #include <string.h>
 #include "kylindriver.h"

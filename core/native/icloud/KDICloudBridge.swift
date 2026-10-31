@@ -1,6 +1,6 @@
 // KDICloudBridge.swift — CloudKit bridge for the iCloud connector.
 //
-// Compiled into Apple binaries only (`scripts/build.py build --with-icloud-bridge`)
+// Compiled into Apple binaries only (`KYLINDRIVER_CARGO_FEATURES=icloud-bridge scripts/build.py build`)
 // and linked into `libkylindriver` by `core/local/build.rs`. It owns transport and
 // platform-auth code only: sync policy, conflict resolution and encryption stay in
 // the Rust kernel (tech_design.md §3.6).

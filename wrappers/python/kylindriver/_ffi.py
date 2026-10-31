@@ -152,6 +152,9 @@ def _candidate_paths() -> list[Path]:
     if build_root.is_dir():
         for child in sorted(build_root.iterdir()):
             if child.is_dir():
+                for profile in ("release", "debug"):
+                    for name in names:
+                        candidates.append(child / profile / "lib" / name)
                 for name in names:
                     candidates.append(child / name)
 

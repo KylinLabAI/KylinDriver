@@ -132,7 +132,7 @@ gitignored and never commit them.
 
 - **One compute layer** — connectors, chunking, LWW, crypto, and the offline queue live in the Rust kernel; wrappers are zero-compute and `core/` builds without any wrapper installed.
 - **`build/` is the single artifact root** (gitignored). Do not scatter output in source dirs or add a second `dist/`, `out/`, or `target/` root.
-- **`test/` is centralized** — core under `test/core/`, wrapper conformance under `test/wrappers/`, shared cases under `test/case_lists/`, QA end-to-end under `test/e2e/` (run with `python scripts/build.py e2e`, always against the packaged artifact).
+- **`test/` is centralized** — core under `test/core/`, wrapper conformance under `test/wrappers/`, shared cases under `test/case_lists/`, QA end-to-end under `test/e2e/` (run through `python scripts/build.py test`, always against the packaged artifact).
 - **`docs/` is a pointer only** (no standalone `.md` except `docs/references.md`), and the generated tree MUST NOT be reorganized, renamed, or flattened. No duplicate `common/`, `shared/`, or `lib/`; new shared behavior goes in `core/`, not in a wrapper.
 
 ## Core Modules
@@ -154,21 +154,24 @@ All cross-cutting logic lives in `core/`. Do NOT reinvent it in a wrapper.
 
 ## Unified Build
 
-`python scripts/build.py {build|test|package|publish}` is the single entry point
-(`scripts/README.md`). It is stdlib-only Python 3.11+; `test` gates `package`,
-and all output lands under `build/` (gitignored).
+`python scripts/build.py {build|test|clean|package|publish}` is the single entry
+point (`scripts/README.md`). It is stdlib-only Python 3.11+; artifacts land under
+`build/` (gitignored) and scratch/cache stays in `$TMPDIR/KylinDriver/`.
 
-- `build` — `cargo build --release` plus the cbindgen header; fails on a tracked
+- `build` — `cargo build` plus the cbindgen header; fails on a tracked
   handwritten `*.h`/`*.hpp` (the header is generated).
 - `test` — `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`,
-  shared case-list validation, and the Python wrapper E2E suite.
-- `package` — `build/<os-arch>/` with the library, header, `LICENSE`,
-  `kylindriver.json`, and `SHA256SUMS`.
-- `publish` — stages a deterministic tarball plus a `kylinartifacts.json`
-  fragment; the release workflow owns the upload.
+  shared case-list validation, the Python wrapper suite, and the packaged-artifact
+  E2E suite.
+- `package` — stages the per-platform core slice and the thin wrapper packages
+  under `build/<platform>/<config>/` (`lib/`, `include/`, `LICENSE`,
+  `kylindriver.json`) and collects the deliverables into `build/dist/`.
+- `publish` — sends the assets in `build/dist/` to KylinArtifacts; the release
+  workflow owns the GitHub release and Gitee mirror.
 
-CI runs exactly `python scripts/build.py package` on ubuntu-22.04, macos-14, and
-windows-2022 (`.github/workflows/ci.yml`). Never hand-run `cargo` in CI.
+CI runs `python scripts/build.py test` and then `package` per platform on
+ubuntu-22.04, macos-14, and windows-2022 (`.github/workflows/ci.yml`). Never
+hand-run `cargo` in CI.
 
 ## SDK / Tool Detection & Install
 

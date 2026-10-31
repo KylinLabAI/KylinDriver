@@ -62,7 +62,7 @@ internal object KylinDriverNative {
         // The wrapper's own build output, relative to the directory the JVM was
         // started in (wrappers/kotlin, or the wrapper root when run from a jar).
         for (dir in walkUp(File(System.getProperty("user.dir") ?: "."))) {
-            for (relative in listOf("build/jni", "build/native")) {
+            for (relative in listOf("build/jni", "build/native", "build/kotlin/jni")) {
                 val candidate = File(dir, "$relative/$shimName")
                 searched += candidate.path
                 if (candidate.isFile) return candidate.absolutePath
@@ -103,6 +103,10 @@ internal object KylinDriverNative {
             val buildRoot = File(dir, "build")
             val children = buildRoot.listFiles()?.sortedBy { it.name }.orEmpty()
             for (child in children) {
+                for (profile in listOf("release", "debug")) {
+                    val nested = File(child, "$profile/lib/$coreName")
+                    if (nested.isFile) return nested.absolutePath
+                }
                 val candidate = File(child, coreName)
                 if (candidate.isFile) return candidate.absolutePath
             }

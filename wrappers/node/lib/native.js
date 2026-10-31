@@ -58,6 +58,11 @@ function coreCandidates() {
     const buildRoot = path.join(REPO_ROOT, 'build');
     if (fs.existsSync(buildRoot)) {
         for (const entry of fs.readdirSync(buildRoot).sort()) {
+            for (const profile of ['release', 'debug']) {
+                for (const name of names) {
+                    list.push(path.join(buildRoot, entry, profile, 'lib', name));
+                }
+            }
             for (const name of names) {
                 list.push(path.join(buildRoot, entry, name));
             }

@@ -425,7 +425,7 @@ final class IntegrationTests: XCTestCase {
             XCTAssertTrue(try client.providers().contains { $0.kind == "icloud" })
         } catch let error as KylinDriverError {
             // This build ships without the CloudKit bridge (built with
-            // `--with-icloud-bridge` only in Apple release pipelines), so the
+            // `KYLINDRIVER_CARGO_FEATURES=icloud-bridge` only in Apple release pipelines), so the
             // core must refuse with a typed code instead of crashing.
             XCTAssertEqual(error.code, .providerUnavailable, "\(error)")
             XCTAssertFalse(error.message.isEmpty)

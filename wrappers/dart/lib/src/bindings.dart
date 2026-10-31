@@ -356,6 +356,10 @@ class KdBindings {
         continue;
       }
       for (final dir in dirs) {
+        for (final profile in <String>['release', 'debug']) {
+          final nested = File('${dir.path}/$profile/lib/$name');
+          if (nested.existsSync()) return nested.absolute.path;
+        }
         final packaged = File('${dir.path}/$name');
         if (packaged.existsSync()) return packaged.absolute.path;
       }

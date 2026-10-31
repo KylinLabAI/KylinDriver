@@ -150,6 +150,10 @@ struct AbiTable {
             let dirs = (try? FileManager.default.contentsOfDirectory(atPath: buildRoot))?
                 .sorted() ?? []
             for dir in dirs {
+                for profile in ["release", "debug"] {
+                    let nested = buildRoot + "/" + dir + "/" + profile + "/lib/" + name
+                    if FileManager.default.fileExists(atPath: nested) { return nested }
+                }
                 let candidate = buildRoot + "/" + dir + "/" + name
                 if FileManager.default.fileExists(atPath: candidate) { return candidate }
             }

@@ -10,13 +10,31 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 
-lib="$repo/target/release/libkylindriver.dylib"
-[ -f "$lib" ] || lib="$repo/target/release/libkylindriver.so"
+# `build.py` lays the core out as build/<os>-<arch>/<config>/lib/<library>.
+uname_slug() {
+    arch=$(uname -m)
+    case "$arch" in
+        arm64|aarch64) arch=arm64 ;;
+        *) arch=x64 ;;
+    esac
+    case "$(uname -s)" in
+        Darwin) echo "darwin-$arch" ;;
+        MINGW*|MSYS*|CYGWIN*) echo "windows-x64" ;;
+        *) echo "linux-$arch" ;;
+    esac
+}
+slug=$(uname_slug)
+config=${KYLINDRIVER_CONFIG:-release}
+case "$slug" in
+    windows-*) libname=kylindriver.dll ;;
+    darwin-*) libname=libkylindriver.dylib ;;
+    *) libname=libkylindriver.so ;;
+esac
+lib=${KYLINDRIVER_LIBRARY:-"$repo/build/$slug/$config/lib/$libname"}
 if [ ! -f "$repo/build/include/kylindriver.h" ] || [ ! -f "$lib" ]; then
     echo "building the core first (no header or no libkylindriver yet)" >&2
-    python3 "$repo/scripts/build.py" build
-    lib="$repo/target/release/libkylindriver.dylib"
-    [ -f "$lib" ] || lib="$repo/target/release/libkylindriver.so"
+    python3 "$repo/scripts/build.py" --config "$config" build --lang rust
+    lib="$repo/build/$slug/$config/lib/$libname"
 fi
 
 # The integration tests connect a throwaway WebDAV provider. Without the memory
@@ -27,7 +45,8 @@ KYLINDRIVER_CRED_STORE=${KYLINDRIVER_CRED_STORE:-memory}
 libdir=$(dirname "$lib")
 DYLD_LIBRARY_PATH="$libdir${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export DYLD_LIBRARY_PATH LD_LIBRARY_PATH KYLINDRIVER_CRED_STORE
+CGO_LDFLAGS="-L$libdir${CGO_LDFLAGS:+ $CGO_LDFLAGS}"
+export DYLD_LIBRARY_PATH LD_LIBRARY_PATH CGO_LDFLAGS KYLINDRIVER_CRED_STORE
 
 cd "$here"
 

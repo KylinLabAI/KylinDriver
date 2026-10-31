@@ -1,6 +1,6 @@
 {
   "source": "draft/KylinDriver/docs/engineering/ta_plan.md (Stage E - the only case source for Stage J)",
-  "run_mode": "python scripts/build.py e2e (packaged artifact under build/<os-arch>/)",
+  "run_mode": "python scripts/build.py test --lang rust (packaged artifact under build/<platform>/<config>/)",
   "legend": {
     "e2e-pass": "implemented in this suite and green on the platform that ran it",
     "e2e-pass-partial": "implemented, but only part of the ta_plan case is executable yet",
@@ -19,7 +19,7 @@
     { "id": "E2E-CONNECT-2", "tag": "core", "status": "e2e-pass", "test": "test_webdav_connect_flow_saves_data_remotely" },
     { "id": "E2E-CONNECT-3", "tag": "full", "status": "e2e-pass", "test": "test_wrong_credentials_leave_nothing_saved" },
     { "id": "E2E-CONNECT-4", "tag": "full", "status": "e2e-pass-partial", "test": "test_forged_redirect_is_refused_and_stores_no_tokens", "note": "forged redirect is refused and no tokens stored; the full state-mismatch path is exercised once a fake authorize endpoint exists" },
-    { "id": "E2E-CONNECT-5", "tag": "full", "status": "e2e-pass-partial", "test": "test_icloud_without_a_linked_bridge_refuses_connect", "note": "the unbridged binary refuses iCloud with a typed KD_E_PROVIDER_UNAVAILABLE and persists nothing; the enable dialog rendering on darwin-arm64 is pending-ui, and the connected path needs an Apple binary built with --with-icloud-bridge plus an entitled container" },
+    { "id": "E2E-CONNECT-5", "tag": "full", "status": "e2e-pass-partial", "test": "test_icloud_without_a_linked_bridge_refuses_connect", "note": "the unbridged binary refuses iCloud with a typed KD_E_PROVIDER_UNAVAILABLE and persists nothing; the enable dialog rendering on darwin-arm64 is pending-ui, and the connected path needs an Apple binary built with KYLINDRIVER_CARGO_FEATURES=icloud-bridge plus an entitled container" },
     { "id": "E2E-OFFLINE-1", "tag": "core", "status": "e2e-pass", "test": "test_offline_save_queues_then_flushes_after_reconnect" },
     { "id": "E2E-OFFLINE-2", "tag": "core", "status": "e2e-pass", "test": "test_offline_save_queues_then_flushes_after_reconnect" },
     { "id": "E2E-OFFLINE-3", "tag": "full", "status": "covered-at-integration", "test": "queued_write_retries_after_backoff_and_then_succeeds", "note": "persistent-failure retry and restart retention are Stage I integration coverage; the Try again UI is pending-ui" },

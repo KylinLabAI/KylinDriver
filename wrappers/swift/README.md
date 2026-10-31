@@ -31,10 +31,10 @@ run once. (Nothing is checked in from `build/` on purpose — the header is alwa
 regenerated from the Rust sources.)
 
 The package then loads the dylib at run time rather than linking it, so a host
-can ship the prebuilt binary from `build/<os-arch>/` without relinking — and the
+can ship the prebuilt binary from `build/<os-arch>/<config>/lib/` without relinking — and the
 package needs no `unsafeFlags`, which SPM refuses for dependencies. Lookup order
 is the same as the Dart and Python wrappers: `KYLINDRIVER_LIBRARY`, then
-`target/{release,debug}`, then `build/<slug>/`, then the host bundle's
+`target/{release,debug}`, then `build/<slug>/<config>/lib/`, then the host bundle's
 `Frameworks` directory, then the platform loader path. A shipped app should set
 `Configuration.libraryPath` explicitly, because a sandboxed app cannot export an
 environment variable.
@@ -57,7 +57,7 @@ try provider.sync()
 ```
 
 iCloud goes through the CloudKit bridge and needs an entitled Apple build
-(`scripts/build.py --with-icloud-bridge`). Without the bridge the row is hidden
+(`KYLINDRIVER_CARGO_FEATURES=icloud-bridge scripts/build.py build`). Without the bridge the row is hidden
 from `providers()` and `connect(kind: "icloud")` throws
 `KdCode.providerUnavailable` — the core never half-connects.
 

@@ -3,8 +3,7 @@
 Run through the unified entry point (never bare python, never against a
 build-tree binary):
 
-    python scripts/build.py package        # produce the packaged artifact
-    python scripts/build.py e2e            # run this suite against it
+    python scripts/build.py test --lang rust   # builds, packages, then runs this suite
 
 Case IDs in the test names map 1:1 to `ta_plan.md` (the Stage E deliverable and
 the only case source for Stage J). Cases this platform cannot run are listed in
@@ -19,11 +18,17 @@ import sys
 import unittest
 from pathlib import Path
 
-from common import configure_headless_environment, host_platform, runtime_dir, wait_for
+from common import (
+    build_config,
+    configure_headless_environment,
+    host_platform,
+    runtime_dir,
+    wait_for,
+)
 
 configure_headless_environment()
 
-from kylindriver import Client, KylinDriverError  # noqa: E402
+from kylindriver import Client, KD_E_NETWORK, KylinDriverError  # noqa: E402
 
 from fixtures import (  # noqa: E402
     FakeProvider,
@@ -280,11 +285,15 @@ class E2ECore(unittest.TestCase):
         self.assertEqual(app_a.queue_stats()[0], 1)
         self.assertEqual(app_b.queue_stats()[0], 1)
 
-        # Each instance sees only its own records; nothing crosses over.
-        paths_a = [item["path"] for item in provider_a.list()["items"]]
-        paths_b = [item["path"] for item in provider_b.list()["items"]]
-        self.assertEqual(paths_a, ["app-a/only.txt"])
-        self.assertEqual(paths_b, ["app-b/only.txt"])
+        # Each instance reads its own queued record offline (local-first) and
+        # never the other's: a cross-app read finds no local record and has to
+        # reach the unreachable remote, so it surfaces KD_E_NETWORK instead of
+        # returning the sibling's bytes.
+        self.assertEqual(provider_a.get("app-a/only.txt"), b"a")
+        self.assertEqual(provider_b.get("app-b/only.txt"), b"b")
+        with self.assertRaises(KylinDriverError) as caught:
+            provider_a.get("app-b/only.txt")
+        self.assertEqual(caught.exception.code, KD_E_NETWORK)
         self.assertNotEqual(root_a, root_b)
 
     # -- E2E-STATUS-1 (feature: status-card) --------------------------------
@@ -314,7 +323,7 @@ class E2ECore(unittest.TestCase):
     # -- E2E-QUICKSTART-3 (feature: developer-quickstart) -------------------
 
     def test_package_ships_license_and_machine_readable_manifest(self) -> None:
-        build = BUILD / host_platform()
+        build = BUILD / host_platform() / build_config() / "stage" / "core"
         self.assertTrue((build / "LICENSE").is_file(), "Apache-2.0 LICENSE must ship")
         metadata = build / "kylindriver.json"
         self.assertTrue(metadata.is_file())

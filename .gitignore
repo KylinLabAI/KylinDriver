@@ -42,9 +42,6 @@ out/
 coverage/
 *.tsbuildinfo
 
-# js-lite generated wasm bindings (produced by `npm run build`; published to npm, not committed)
-wrappers/js-lite/pkg/
-
 # Dart / Flutter
 .dart_tool/
 *.apk

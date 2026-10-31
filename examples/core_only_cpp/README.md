@@ -11,9 +11,13 @@ From this directory, after building the core:
 ```bash
 python ../../scripts/build.py build
 
-cmake -S . -B build -DKD_LIBRARY_DIR=../../target/release
+cmake -S . -B build
 cmake --build build
 ```
+
+`CMakeLists.txt` defaults `KD_LIBRARY_DIR` to the build tree's
+`build/<os-arch>/release/lib/`; pass `-DKD_LIBRARY_DIR=<dir>` for a `debug`
+config or a different tree.
 
 On Windows with Visual Studio, run the commands from a Developer PowerShell so
 `cl.exe` is on `PATH`.

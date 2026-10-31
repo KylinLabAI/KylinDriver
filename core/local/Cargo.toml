@@ -20,7 +20,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 default = ["native"]
 native = ["rusqlite", "reqwest"]
 # Link the Swift CloudKit bridge into Apple binaries (core/native/icloud).
-# Enabled by `scripts/build.py build --with-icloud-bridge`; off by default so
+# Enabled by `KYLINDRIVER_CARGO_FEATURES=icloud-bridge scripts/build.py build`; off by default so
 # non-Apple builds and the default test gate never need the Swift toolchain.
 icloud-bridge = []
 

@@ -117,13 +117,14 @@ python --version     # build tooling
 `scripts/build.py` is the single entry point (Python 3.11+, stdlib only):
 
 ```bash
-python scripts/build.py build     # cargo build --release + cbindgen header
-python scripts/build.py test      # fmt + clippy + tests + case lists + Python E2E
-python scripts/build.py package   # -> build/<os-arch>/ (library, header, LICENSE, SHA256SUMS)
+python scripts/build.py build     # cargo build + cbindgen header
+python scripts/build.py test      # fmt + clippy + tests + case lists + Python + E2E
+python scripts/build.py package   # -> build/<platform>/<config>/ + build/dist/
 ```
 
-Never hand-run `cargo` / `flutter` / `npm` per directory; CI runs exactly
-`python scripts/build.py package` on ubuntu-22.04, macos-14, and windows-2022.
+Never hand-run `cargo` / `flutter` / `npm` per directory; CI runs
+`python scripts/build.py test` and `package` on ubuntu-22.04, macos-14, and
+windows-2022.
 
 ## Usage
 
@@ -144,8 +145,9 @@ and [docs/engineering/module/ffi-adapter.md](docs/engineering/module/ffi-adapter
 
 `scripts/build.py` is the only build entrypoint. Run `python scripts/build.py test`
 before opening a PR; it enforces formatting, clippy, the Rust test suite, the
-shared case lists, and the Python wrapper E2E suite. `python scripts/build.py
-package` produces the `build/<os-arch>/` artifact tree.
+shared case lists, and the packaged-artifact E2E suite. `python scripts/build.py
+package` produces the `build/<platform>/<config>/` tree and stages the
+deliverables into `build/dist/`.
 
 Tests are centralized under `test/`:
 

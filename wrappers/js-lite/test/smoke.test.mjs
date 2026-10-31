@@ -11,7 +11,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import binding from "../pkg/kylindriver_js_lite.js";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   CHOOSER_HEADLINE,
   CHOOSER_INTRO,
@@ -32,6 +33,15 @@ import {
   statusDetailLines,
   uiStatusFor,
 } from "../ui/status-card.js";
+
+// wasm-bindgen output lives under the repo build root, not next to the sources;
+// `scripts/build.py test` passes KYLINDRIVER_WASM_DIR, while a bare `npm test`
+// after `npm run build` falls back to the local `pkg/`.
+const wasmDir =
+  process.env.KYLINDRIVER_WASM_DIR || path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "pkg");
+const { default: binding } = await import(
+  pathToFileURL(path.join(wasmDir, "kylindriver_js_lite.js")).href
+);
 
 const { KdClient } = binding;
 

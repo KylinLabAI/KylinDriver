@@ -9,14 +9,15 @@ Implements the native legs of:
   (raw C ABI here, Python wrapper in `test_e2e_core.py`) must produce
   byte-identical `get` results and equal list ordering.
 
-The library is loaded from `build/<os-arch>/` (the packaged artifact) — see
-`common.assert_packaged_library()`. Signatures mirror the generated
+The library is loaded from `build/<platform>/<config>/lib/` (the packaged
+artifact) — see `common.assert_packaged_library()`. Signatures mirror the generated
 `kylindriver.h`; never re-declare them from memory.
 """
 
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -68,7 +69,11 @@ class KdClientConfig(ctypes.Structure):
 class E2EAbiSmoke(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.lib = ctypes.CDLL(str(Path(__file__).resolve().parents[2] / "build" / host_platform() / library_name(host_platform())))
+        cls.lib = ctypes.CDLL(str(
+            Path(__file__).resolve().parents[2] / "build" / host_platform()
+            / os.environ.get("KYLINDRIVER_CONFIG", "release") / "lib"
+            / library_name(host_platform())
+        ))
         cls.lib.kd_client_new.argtypes = [ctypes.POINTER(KdClientConfig), ctypes.POINTER(ctypes.c_void_p)]
         cls.lib.kd_client_new.restype = ctypes.c_int32
         cls.lib.kd_client_free.argtypes = [ctypes.c_void_p]

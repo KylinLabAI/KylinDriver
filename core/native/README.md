@@ -19,12 +19,12 @@ conflict resolution, and encryption stay in the Rust kernel.
 `icloud-bridge` cargo feature is on:
 
 ```bash
-python scripts/build.py build --with-icloud-bridge
+KYLINDRIVER_CARGO_FEATURES=icloud-bridge python scripts/build.py build
 ```
 
 The feature is off by default so the standard test gate and non-Apple builds
-never need the Swift toolchain; `scripts/build.py` refuses the flag outside a
-macOS/iOS host.
+never need the Swift toolchain; `scripts/build.py` refuses
+`KYLINDRIVER_CARGO_FEATURES=icloud-bridge` outside a macOS/iOS host.
 
 - **Protocol** — one JSON request in, one JSON reply out, over
   `kd_icloud_call` / `kd_icloud_free` (`core/local/src/connector/icloud.rs`

@@ -2,8 +2,8 @@
 
 Stage J rules encoded here (ta_plan.md "Test package" + ta_solution.md §6):
 
-- E2E runs against the **packaged** artifact (`build/<os-arch>/`), never a
-  build-tree binary. `assert_packaged_library()` fails the run otherwise.
+- E2E runs against the **packaged** artifact (`build/<platform>/<config>/`), never a
+  build-tree binary. `packaged_library()` fails the run otherwise.
 - Runtime output goes to the system temp folder, never into the repo tree.
 - Credentials stay in the in-memory store: CI runners have no OS secure store.
 """
@@ -11,6 +11,7 @@ Stage J rules encoded here (ta_plan.md "Test package" + ta_solution.md §6):
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -46,22 +47,31 @@ def library_name(slug: str) -> str:
     return "libkylindriver.so"
 
 
+def build_config() -> str:
+    """`debug` when the caller asked for it, else `release` (build.py sets the env)."""
+    return os.environ.get("KYLINDRIVER_CONFIG", "release").strip() or "release"
+
+
 def packaged_library() -> Path:
     """The artifact a consumer installs, or a clear failure saying why not."""
     slug = host_platform()
-    candidate = BUILD / slug / library_name(slug)
+    candidate = BUILD / slug / build_config() / "lib" / library_name(slug)
     if candidate.is_file():
         return candidate
     raise AssertionError(
         "E2E must run against the packaged artifact, and none was found at "
-        f"{candidate}. Run `python scripts/build.py package` first "
+        f"{candidate}. Run `python scripts/build.py test --lang rust` first "
         "(ta_plan.md: never a locally rebuilt build-tree binary)."
     )
 
 
 def runtime_dir(name: str) -> Path:
-    """Repo-scoped scratch dir inside the system temp folder."""
+    """Repo-scoped scratch dir inside the system temp folder, empty for this run."""
     base = Path(tempfile.gettempdir()) / "KylinDriver" / "e2e" / name
+    # An interrupted earlier run leaves queued rows behind; reusing them silently
+    # changes this run's expected counts, so every case starts from clean state.
+    if base.exists():
+        shutil.rmtree(base)
     base.mkdir(parents=True, exist_ok=True)
     return base
 

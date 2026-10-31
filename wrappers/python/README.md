@@ -16,7 +16,7 @@ The loader checks, in order:
 
 1. `KYLINDRIVER_LIBRARY` (absolute path to the shared library)
 2. `<repo>/target/release/` and `<repo>/target/debug/`
-3. `<repo>/build/<os-arch>/` (the packaged artifact tree)
+3. `<repo>/build/<os-arch>/<config>/lib/` (the packaged artifact tree)
 4. The `kylindriver/` package directory
 
 Build the core first:

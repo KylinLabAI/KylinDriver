@@ -1,52 +1,110 @@
-# Official release environment (Stage K execution path).
+# Official release environment.
 #
-# Reacts to `v*` tags with the mandatory `!v*-rc*` negative pattern inside the
-# same tags list — GitHub rejects `tags:` + `tags-ignore:` on one push event,
-# and a plain `v*` workflow without the exclusion would also fire for
-# pre-release `-rcN` tags and publish them as official releases.
+# Manual dispatch ONLY: pass RELEASE_TAG (an official `vX.Y.Z` tag, no `-rcN`,
+# that already exists on the remote). The `-rcN` exclusion is enforced by the
+# `no-tag-info` guard and by every job's `if:` — a pre-release dispatched here
+# is a no-op. `ci.yml` owns `vX.Y.Z-rcN` test packages.
 #
-# `ci.yml` owns the pre-release (`v*-rc*`) test packages and the KylinArtifacts
-# pre-release channel; this workflow is NOT a source of test packages.
+# Rule 0: every build/package/publish job calls `scripts/build.py` exactly once.
+# The YAML only orchestrates the matrix, the artifact plumbing and the release
+# host steps — it never inlines cargo / npm / swift / go / wasm-bindgen.
 
 name: release
 
 on:
-  push:
-    tags: ["v*", "!v*-rc*"]
-
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  workflow_dispatch:
+    inputs:
+      RELEASE_TAG:
+        description: 'Official release tag to build & publish, e.g. v1.2.0 (v*-rc* is rejected here)'
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.RELEASE_TAG }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.event.inputs.RELEASE_TAG }}
+  PRODUCT: kylindriver
+  SCRIPT: scripts/build.py
 
 jobs:
-  build:
-    name: build (${{ matrix.os }})
+  no-tag-info:
+    name: Skipped — not an official tag
+    if: ${{ !startsWith(github.event.inputs.RELEASE_TAG, 'v') || contains(github.event.inputs.RELEASE_TAG, '-rc') }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Explain how to trigger an official release
+        run: |
+          echo "RELEASE_TAG '${{ github.event.inputs.RELEASE_TAG }}' is not an official tag (expected vX.Y.Z without -rcN)."
+          echo "All build jobs have been skipped to save CI resources."
+          echo ""
+          echo "To trigger a full release:"
+          echo "  1. Bump [workspace.package] version in Cargo.toml."
+          echo "  2. Create and push an annotated tag:"
+          echo "     git tag -a v1.0.0 -m 'Release notes here'"
+          echo "     git push origin v1.0.0"
+          echo "  3. Dispatch this workflow (Actions -> Run workflow) with RELEASE_TAG=v1.0.0"
+
+  verify-version:
+    name: Verify tag matches the manifest
+    if: startsWith(github.event.inputs.RELEASE_TAG, 'v') && !contains(github.event.inputs.RELEASE_TAG, '-rc')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.RELEASE_TAG }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The tag == manifest gate lives in the script (one implementation for
+      # local + CI); `--dry-run` runs the gate without touching the tree.
+      - name: Tag / manifest version gate
+        run: python3 "$SCRIPT" build --dry-run --lang rust --version "$RELEASE_TAG" --strict
+
+  build-libs:
+    name: Package core slice (${{ matrix.platform }})
+    if: startsWith(github.event.inputs.RELEASE_TAG, 'v') && !contains(github.event.inputs.RELEASE_TAG, '-rc')
+    needs: verify-version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        # Same policy note as `ci.yml`: darwin-x64 is cross-built on the arm64
+        # macos-14 runner, while the mobile rows (ios-arm64 / android-arm64 /
+        # ohos-arm64) are deliberately dropped for lack of the required SDKs.
         include:
           - os: ubuntu-22.04
-            slug: linux-x64
+            platform: linux-x64
           - os: macos-14
-            slug: darwin-arm64
+            platform: darwin-arm64
+          - os: macos-14
+            platform: darwin-x64
           - os: windows-2022
-            slug: windows-x64
+            platform: windows-x64
     steps:
       - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@v2
+          ref: ${{ github.event.inputs.RELEASE_TAG }}
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Add the x86_64 macOS target (darwin-x64 row)
+        if: matrix.platform == 'darwin-x64'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
 
       - name: Linux native dependencies
         if: runner.os == 'Linux'
@@ -54,62 +112,150 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libdbus-1-dev pkg-config
 
-      - name: Build, test, package
-        run: python scripts/build.py package
-
-      - name: QA end-to-end suite
-        run: python scripts/build.py e2e
-
-      - name: Stage the release tarball
+      # One core slice per OS runner, each published to its own store slot.
+      - name: Package the native core slice
         shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-        run: python scripts/build.py publish --version "$TAG"
+        run: python3 "$SCRIPT" package --lang rust --platform "${{ matrix.platform }}" --version "$RELEASE_TAG" --strict --allow-cross
 
       - uses: actions/upload-artifact@v4
         with:
-          name: kylindriver-${{ matrix.slug }}
-          path: build/${{ matrix.slug }}/
+          name: ${{ env.PRODUCT }}-${{ env.RELEASE_TAG }}-${{ matrix.platform }}
+          path: build/dist/*
           if-no-files-found: error
+          retention-days: 1
 
-      # The deterministic tarball is the release asset; the exploded package
-      # tree above is for inspection.
-      - uses: actions/upload-artifact@v4
-        with:
-          name: kylindriver-tarball-${{ matrix.slug }}
-          path: build/release/*.tar.gz
-          if-no-files-found: error
-
-  publish:
-    name: publish GitHub release + Gitee mirror
-    needs: build
+  package-wrappers:
+    name: Package thin wrappers (any)
+    if: startsWith(github.event.inputs.RELEASE_TAG, 'v') && !contains(github.event.inputs.RELEASE_TAG, '-rc')
+    needs: verify-version
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          ref: ${{ github.event.inputs.RELEASE_TAG }}
 
-      - name: Publish the GitHub release with all platform packages
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          tag="${GITHUB_REF#refs/tags/}"
-          notes="KylinDriver $tag — see the release notes in the tag message and docs/references.md."
-          files=$(find artifacts -name '*.tar.gz' | sort)
-          gh release create "$tag" $files --title "KylinDriver $tag" --notes "$notes"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
-      # Gitee is the primary remote for this repo; the tag and the packaged
-      # files are mirrored so both hosts stay identical. GITEE_REMOTE is a full
-      # authenticated push URL stored as a repository secret, e.g.
-      # https://<user>:<token>@gitee.com/KylinLab/KylinDriver.git
-      - name: Mirror the tag to Gitee
-        env:
-          GITEE_REMOTE: ${{ secrets.GITEE_REMOTE }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-bindgen (js-lite build)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.99
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Package all language bindings
+        run: python3 "$SCRIPT" package --lang node,js-lite,dart,swift,kotlin,python,go --platform any --version "$RELEASE_TAG" --strict
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PRODUCT }}-${{ env.RELEASE_TAG }}-wrappers
+          path: build/dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-kylinartifacts:
+    name: Publish to KylinArtifacts
+    if: startsWith(github.event.inputs.RELEASE_TAG, 'v') && !contains(github.event.inputs.RELEASE_TAG, '-rc')
+    needs: [build-libs, package-wrappers]
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ secrets.GH_CI_PUBLIC_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GH_CI_PUBLIC_TOKEN }}
+      GITEE_RELEASE_TOKEN: ${{ secrets.GITEE_RELEASE_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.RELEASE_TAG }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Checkout the KylinArtifacts tooling (kyart CLI)
         run: |
-          set -euo pipefail
-          tag="${GITHUB_REF#refs/tags/}"
-          git remote add gitee "$GITEE_REMOTE"
-          git push gitee "refs/tags/$tag"
+          echo "KYLINARTIFACTS_DIR=${RUNNER_TEMP}/KylinArtifacts" >> "$GITHUB_ENV"
+          # The store mirror is private: authenticate the clone with the same
+          # token that will later push the release assets.
+          git clone --depth 1 --branch "${KYLINARTIFACTS_VERSION}" \
+            "https://x-access-token:${GH_TOKEN}@github.com/${KYLINARTIFACTS_REPO}.git" \
+            "${RUNNER_TEMP}/KylinArtifacts"
+        env:
+          KYLINARTIFACTS_VERSION: ${{ vars.KYLINARTIFACTS_VERSION || 'master' }}
+          KYLINARTIFACTS_REPO: ${{ vars.KYLINARTIFACTS_REPO || 'KylinLabAI/KylinArtifacts' }}
+
+      - name: Download every packaged asset into build/dist
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PRODUCT }}-${{ env.RELEASE_TAG }}-*
+          merge-multiple: true
+          path: build/dist
+
+      - name: Publish to KylinArtifacts
+        run: python3 "$SCRIPT" publish --version "$RELEASE_TAG" --strict
+
+  publish-release:
+    name: Create the GitHub release
+    if: startsWith(github.event.inputs.RELEASE_TAG, 'v') && !contains(github.event.inputs.RELEASE_TAG, '-rc')
+    needs: [publish-kylinartifacts]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GH_CI_PUBLIC_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - name: Download every packaged asset into build/dist
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PRODUCT }}-${{ env.RELEASE_TAG }}-*
+          merge-multiple: true
+          path: build/dist
+
+      - name: Extract the annotated tag message as release notes
+        run: |
+          tag_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" --jq '.object.sha')
+          gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_sha}" --jq '.message' > "$RUNNER_TEMP/release-notes.md"
+          echo ---
+          cat "$RUNNER_TEMP/release-notes.md"
+
+      # Idempotent by overwrite (`--clobber`), never by deleting a delivered tag.
+      - name: Create or refresh the GitHub release
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" build/dist/* --clobber
+            gh release edit "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            gh release create "$RELEASE_TAG" build/dist/* \
+              --title "KylinDriver $RELEASE_TAG" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+
+  mirror-gitee:
+    name: Mirror the tag to Gitee
+    if: startsWith(github.event.inputs.RELEASE_TAG, 'v') && !contains(github.event.inputs.RELEASE_TAG, '-rc')
+    needs: [publish-release]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.RELEASE_TAG }}
+          fetch-depth: 0
+
+      - name: Push the tag to the Gitee primary
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_RELEASE_TOKEN }}
+        run: |
+          git push "https://oauth2:${GITEE_TOKEN}@gitee.com/KylinLab/KylinDriver.git" \
+            "refs/tags/${RELEASE_TAG}"

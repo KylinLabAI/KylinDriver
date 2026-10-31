@@ -12,7 +12,7 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
-out="$here/build/napi"
+out="${KYLINDRIVER_OUT_DIR:-$repo/build/node}"
 header_dir="$repo/build/include"
 
 if [ ! -f "$header_dir/kylindriver.h" ]; then

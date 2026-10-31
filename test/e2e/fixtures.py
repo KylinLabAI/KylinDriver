@@ -19,7 +19,7 @@ from pathlib import Path
 
 import sys
 
-FIXTURES = Path(__file__).resolve().parents[1] / "wrappers" / "python" / "tests"
+FIXTURES = Path(__file__).resolve().parents[2] / "wrappers" / "python" / "tests"
 if str(FIXTURES) not in sys.path:
     sys.path.insert(0, str(FIXTURES))
 

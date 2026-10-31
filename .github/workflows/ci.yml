@@ -1,48 +1,97 @@
-# Internal test environment (Stage J / TASK-024).
+# Internal test environment (pre-release `vX.Y.Z-rcN` tags only).
 #
-# Triggers ONLY on pre-release tags `vX.Y.Z-rcN` — tag-only to save build
-# minutes (no branch push, no pull_request). Every job is guarded by
-# `contains(github.ref_name, '-rc')` so a manual dispatch off a branch is a
-# no-op. The official release workflow (`release.yml`) matches `v*` with the
-# `!v*-rc*` negative pattern, so the two globs are mutually exclusive and a
-# `-rcN` tag can never start an official release.
+# Manual dispatch ONLY: pass RELEASE_TAG (a `v*-rcN` tag that already exists on
+# the remote). Every job re-guards on `contains(..., '-rc')` so an official tag
+# dispatched here is a no-op instead of a wasted build.
 #
-# This pipeline is the source of the TEST packages QA runs E2E against
-# (ta_plan.md "Test package"): it publishes to the KylinArtifacts pre-release
-# channel only — never a product Release repo, never a GitHub prerelease,
-# never a Gitee mirror — and then removes this run's own artifacts on success.
+# This is the source of the QA test packages: it publishes to KylinArtifacts
+# (the central internal store) ONLY — never a GitHub prerelease, never Gitee,
+# never a product release repo. `release.yml` owns official `v*` releases.
+#
+# Rule 0: every job below calls `scripts/build.py` exactly once per phase.
+# The YAML never spells out cargo / npm / swift / go / wasm-bindgen commands —
+# static checks, wrapper tests and packaging are owned by the script.
 
 name: ci
 
 on:
-  push:
-    tags: ["v*-rc*"]
+  workflow_dispatch:
+    inputs:
+      RELEASE_TAG:
+        description: 'Pre-release tag to test & publish, e.g. v0.1.0-rc1 (must match v*-rc*)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.inputs.RELEASE_TAG }}
   cancel-in-progress: true
+
+env:
+  RELEASE_TAG: ${{ github.event.inputs.RELEASE_TAG }}
+  PRODUCT: kylindriver
+  SCRIPT: scripts/build.py
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
-    if: contains(github.ref_name, '-rc')
+    name: Test (${{ matrix.platform }})
+    if: contains(github.event.inputs.RELEASE_TAG, '-rc')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-14, windows-2022]
+        # `langs` is explicit per runner: the script defaults to `--lang all`
+        # and `--strict` makes an ABSENT toolchain fatal, so each row names
+        # exactly the bindings it can compile and test. The union covers every
+        # binding whose toolchain exists on a stock runner; `dart` / `kotlin`
+        # ship as source in `package` because no hosted runner image carries
+        # their toolchains.
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x64
+            langs: rust,node,js-lite,python,go
+          - os: macos-14
+            platform: darwin-arm64
+            langs: rust,swift,node,js-lite,python,go
+          - os: windows-2022
+            platform: windows-x64
+            langs: rust,node,python,go
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.RELEASE_TAG }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
-
-      - uses: actions/setup-python@v5
+      - name: Add the wasm target (js-lite rows)
+        if: contains(matrix.langs, 'js-lite')
+        uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.11"
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-bindgen (js-lite rows)
+        if: contains(matrix.langs, 'js-lite')
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.99
+
+      - uses: actions/setup-node@v4
+        if: contains(matrix.langs, 'node') || contains(matrix.langs, 'js-lite')
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-go@v5
+        if: contains(matrix.langs, 'go')
+        with:
+          go-version: 'stable'
 
       - name: Linux native dependencies
         if: runner.os == 'Linux'
@@ -50,87 +99,152 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libdbus-1-dev pkg-config
 
-      # One command for every OS: fmt, clippy, cargo test, wrapper E2E and the
-      # packaging of build/<os-arch>/. Never add a bare cargo/python step here —
-      # scripts/build.py is the single entry point.
-      - name: Build, test, package
-        run: python scripts/build.py package
-
-      # QA-owned E2E against the packed artifact produced one step above.
-      - name: QA end-to-end suite
-        run: python scripts/build.py e2e
-
-      - name: Stage the pre-release tarball
+      # One call per job: fmt, clippy, unit tests, shared case lists, the
+      # Python wrapper suite, packaged-artifact E2E and each named binding.
+      - name: Static checks + unit + integration (script-owned)
         shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-        run: python scripts/build.py publish --version "$TAG"
+        run: python3 "$SCRIPT" test --lang "${{ matrix.langs }}" --version "$RELEASE_TAG" --strict
 
-      # Test package -> KylinArtifacts pre-release channel (+SHA256 inside the
-      # tool). KYLINARTIFACTS must carry a GitHub token with repo scope.
-      - name: Publish test package to KylinArtifacts
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.KYLINARTIFACTS }}
-        run: |
-          set -euo pipefail
-          git clone --depth 1 https://gitee.com/KylinLab/KylinArtifacts.git "$RUNNER_TEMP/KylinArtifacts"
-          tag="${{ github.ref_name }}"
-          version="${tag#v}"
-          slug=""
-          case "$RUNNER_OS" in
-            Linux) slug="linux-x64" ;;
-            macOS) slug="darwin-arm64" ;;
-            Windows) slug="windows-x64" ;;
-          esac
-          python "$RUNNER_TEMP/KylinArtifacts/scripts/kyart.py" publish \
-            --product kylindriver \
-            --version "$version" \
-            --platform "$slug" \
-            --file "build/release/kylindriver-v${version}-${slug}.tar.gz"
-
-      # Nothing of this run survives: the published package lives in the
-      # central store, so upload only when something failed for debugging.
-      - name: Upload artifacts for debugging
-        if: failure()
-        uses: actions/upload-artifact@v4
+  build-libs:
+    name: Package core slice (${{ matrix.platform }})
+    if: contains(github.event.inputs.RELEASE_TAG, '-rc')
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Environment policy (app-ci-workflow-creator §3.1) lists macOS ->
+        # darwin-x64 + darwin-arm64 and Windows -> windows-x64. `darwin-x64` is a
+        # cross row on the arm64-only macos-14 runner (hence `--allow-cross` below
+        # plus the x86_64 target step). The mobile rows the policy also names
+        # (`ios-arm64`, `android-arm64`, `ohos-arm64`) are DELIBERATELY DROPPED:
+        # no hosted image here provides the Apple-ios linking, Android NDK or
+        # OHOS SDK they require, and a row that can only fail is not a gate. Add
+        # the row together with its toolchain step once those SDKs are provisioned.
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x64
+          - os: macos-14
+            platform: darwin-arm64
+          - os: macos-14
+            platform: darwin-x64
+          - os: windows-2022
+            platform: windows-x64
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: kylindriver-${{ matrix.os }}
-          path: build/
-          if-no-files-found: ignore
-          retention-days: 7
+          ref: ${{ github.event.inputs.RELEASE_TAG }}
 
-  # js-lite is a standalone crate excluded from the host `cargo --workspace` gate
-  # (see docs/js-lite-wasm-port.md), so it gets its own job. It compiles the core to
-  # wasm AND runs the generated bindings under Node — the runtime proof that catches
-  # wasm-only hazards (e.g. SystemTime::now() aborting) a build-only check misses.
-  wasm:
-    name: wasm (js-lite)
-    if: contains(github.ref_name, '-rc')
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Add the x86_64 macOS target (darwin-x64 row)
+        if: matrix.platform == 'darwin-x64'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
+      # Each OS runner packages its own native core slice; `package` builds the
+      # library when it is not already present, so the tag is built exactly once.
+      - name: Package the native core slice
+        shell: bash
+        run: python3 "$SCRIPT" package --lang rust --platform "${{ matrix.platform }}" --version "$RELEASE_TAG" --strict --allow-cross
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PRODUCT }}-${{ env.RELEASE_TAG }}-${{ matrix.platform }}
+          path: build/dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  package-wrappers:
+    name: Package thin wrappers (any)
+    if: contains(github.event.inputs.RELEASE_TAG, '-rc')
+    needs: test
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.RELEASE_TAG }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen (js-lite build)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.99
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: '22'
 
-      # Pin the CLI to the crate version in wrappers/js-lite/Cargo.toml (=0.2.99).
-      - name: Install wasm-bindgen CLI
-        run: cargo install wasm-bindgen-cli --version 0.2.99 --locked
+      # Wrapper assets are platform-independent (`<token>-any`) and carry no
+      # compiled core, so they are produced once, not per OS.
+      - name: Package all language bindings
+        shell: bash
+        run: python3 "$SCRIPT" package --lang node,js-lite,dart,swift,kotlin,python,go --platform any --version "$RELEASE_TAG" --strict
 
-      - name: Core builds for wasm (no-default-features)
-        run: cargo build -p kylindriver --target wasm32-unknown-unknown --no-default-features --lib --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PRODUCT }}-${{ env.RELEASE_TAG }}-wrappers
+          path: build/dist/*
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: js-lite binds to wasm and passes the Node smoke test
-        working-directory: wrappers/js-lite
+  publish-test-package:
+    name: Publish internal test packages (KylinArtifacts)
+    if: contains(github.event.inputs.RELEASE_TAG, '-rc')
+    needs: [build-libs, package-wrappers]
+    runs-on: ubuntu-22.04
+    env:
+      # Internal QA channel only: QA pulls these via `kyart pull`.
+      GH_TOKEN: ${{ secrets.GH_CI_PUBLIC_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GH_CI_PUBLIC_TOKEN }}
+      GITEE_RELEASE_TOKEN: ${{ secrets.GITEE_RELEASE_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.RELEASE_TAG }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Checkout the KylinArtifacts tooling (kyart CLI)
         run: |
-          npm install
-          npm run build
-          npm test
+          echo "KYLINARTIFACTS_DIR=${RUNNER_TEMP}/KylinArtifacts" >> "$GITHUB_ENV"
+          # The store mirror is private: authenticate the clone with the same
+          # token that will later push the release assets.
+          git clone --depth 1 --branch "${KYLINARTIFACTS_VERSION}" \
+            "https://x-access-token:${GH_TOKEN}@github.com/${KYLINARTIFACTS_REPO}.git" \
+            "${RUNNER_TEMP}/KylinArtifacts"
+        env:
+          KYLINARTIFACTS_VERSION: ${{ vars.KYLINARTIFACTS_VERSION || 'master' }}
+          KYLINARTIFACTS_REPO: ${{ vars.KYLINARTIFACTS_REPO || 'KylinLabAI/KylinArtifacts' }}
+
+      - name: Download every packaged asset into build/dist
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PRODUCT }}-${{ env.RELEASE_TAG }}-*
+          merge-multiple: true
+          path: build/dist
+
+      # Thin caller: the script derives `--release-type` from the `-rcN` suffix
+      # and maps each asset to its store slot. Never pass `--release-type` here.
+      - name: Publish to KylinArtifacts (internal QA channel)
+        run: python3 "$SCRIPT" publish --version "$RELEASE_TAG" --strict
