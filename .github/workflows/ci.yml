@@ -99,3 +99,38 @@ jobs:
           path: build/
           if-no-files-found: ignore
           retention-days: 7
+
+  # js-lite is a standalone crate excluded from the host `cargo --workspace` gate
+  # (see docs/js-lite-wasm-port.md), so it gets its own job. It compiles the core to
+  # wasm AND runs the generated bindings under Node — the runtime proof that catches
+  # wasm-only hazards (e.g. SystemTime::now() aborting) a build-only check misses.
+  wasm:
+    name: wasm (js-lite)
+    if: contains(github.ref_name, '-rc')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Pin the CLI to the crate version in wrappers/js-lite/Cargo.toml (=0.2.99).
+      - name: Install wasm-bindgen CLI
+        run: cargo install wasm-bindgen-cli --version 0.2.99 --locked
+
+      - name: Core builds for wasm (no-default-features)
+        run: cargo build -p kylindriver --target wasm32-unknown-unknown --no-default-features --lib --release
+
+      - name: js-lite binds to wasm and passes the Node smoke test
+        working-directory: wrappers/js-lite
+        run: |
+          npm install
+          npm run build
+          npm test

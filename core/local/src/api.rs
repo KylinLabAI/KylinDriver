@@ -1,21 +1,35 @@
 //! Public Rust API behind the C ABI: local-first operations, providers, vault.
 
+#[cfg(feature = "native")]
 use crate::connector::cloud::{
     authorize_url, exchange_code, google_client_id, onedrive_client_id, parse_redirect,
     OAuthClientConfig, OneDriveConnector, Pkce,
 };
+#[cfg(feature = "native")]
 use crate::connector::huawei::{huawei_client_id, huawei_oauth_config, HuaweiDriveConnector};
+#[cfg(feature = "native")]
 use crate::connector::icloud::{ICloudConnector, ICLOUD_LABEL};
+#[cfg(feature = "native")]
 use crate::connector::webdav::WebDavConnector;
 use crate::connector::{kind_info, require_kind, runtime_probe, Connector, KindInfo};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "native")]
+use crate::content::FsBlobStore;
+#[cfg(not(feature = "native"))]
+use crate::content::{BlobStore, MemoryBlobStore};
+#[cfg(feature = "native")]
+use crate::cred::load_json;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use crate::cred::OsCredStore;
-use crate::cred::{
-    load_json, store_json, CredStore, MemoryCredStore, OAuthCredential, WebDavCredential,
-};
+use crate::cred::{store_json, CredStore, MemoryCredStore, OAuthCredential, WebDavCredential};
 use crate::error::{KdError, Result};
-use crate::logger::{FileLogger, Level, Logger, NullLogger};
-use crate::meta::{MetaStore, SqliteStore};
+#[cfg(feature = "native")]
+use crate::logger::FileLogger;
+use crate::logger::{Level, Logger, NullLogger};
+use crate::meta::MetaStore;
+#[cfg(feature = "native")]
+use crate::meta::SqliteStore;
+#[cfg(not(feature = "native"))]
+use crate::meta::{HostKvStore, MemoryKv};
 use crate::model::*;
 use crate::sync::{StatusHub, StatusSink, SyncEngine, SyncPolicy};
 use crate::vault::{new_salt, Vault};
@@ -35,8 +49,10 @@ const VAULT_VERIFY_TEXT: &[u8] = b"kylindriver-vault-v1";
 /// Secure-store key prefix for tokens obtained by `oauth_complete` but not yet
 /// attached to a provider row. The key survives a crash between the redirect
 /// exchange and `connect`, so authorization is never lost mid-flow.
+#[cfg(feature = "native")]
 const PENDING_OAUTH_PREFIX: &str = "kd-oauth-pending-";
 
+#[cfg(feature = "native")]
 fn pending_oauth_ref(kind: &str) -> String {
     format!("{PENDING_OAUTH_PREFIX}{kind}")
 }
@@ -101,8 +117,12 @@ pub struct StorageClient {
     logger: Arc<dyn Logger>,
     sync: Arc<SyncEngine>,
     status: Arc<StatusHub>,
+    #[cfg(feature = "native")]
     pending_oauth: Mutex<HashMap<String, Pkce>>,
+    // Retained for the OAuth hand-off (native); never read in the web build.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pending_tokens: Mutex<HashMap<String, OAuthCredential>>,
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     last_redirect: Mutex<Option<String>>,
 }
 
@@ -116,6 +136,7 @@ impl Drop for StorageClient {
 }
 
 impl StorageClient {
+    #[cfg(feature = "native")]
     pub fn new(config: ClientConfig) -> Result<Arc<StorageClient>> {
         if config.data_dir.trim().is_empty() {
             return Err(KdError::invalid("data_dir is required"));
@@ -165,7 +186,7 @@ impl StorageClient {
             meta.clone(),
             creds.clone(),
             logger.clone(),
-            blobs,
+            Arc::new(FsBlobStore::new(&blobs)?),
             status.clone(),
             policy,
         ));
@@ -179,6 +200,45 @@ impl StorageClient {
             sync,
             status,
             pending_oauth: Mutex::new(HashMap::new()),
+            pending_tokens: Mutex::new(HashMap::new()),
+            last_redirect: Mutex::new(None),
+        }))
+    }
+
+    /// Web build: no filesystem and no OS secure store, so metadata, credentials,
+    /// and content all live in process memory. The full local-first pipeline runs
+    /// for real; remote provider sync is deferred to the host transport (step 2).
+    /// A `data_dir` is not required.
+    #[cfg(not(feature = "native"))]
+    pub fn new(config: ClientConfig) -> Result<Arc<StorageClient>> {
+        let meta: Arc<dyn MetaStore> = Arc::new(HostKvStore::new(Arc::new(MemoryKv::new())));
+        let creds: Arc<dyn CredStore> = config
+            .cred_store
+            .unwrap_or_else(|| Arc::new(MemoryCredStore::new()));
+        let logger: Arc<dyn Logger> = config.logger.unwrap_or_else(|| Arc::new(NullLogger));
+        let blobs: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+        let status = Arc::new(StatusHub::new());
+        let policy = SyncPolicy {
+            interval_ms: config.interval_ms,
+            on_reconnect: config.on_reconnect,
+            metered_ok: config.metered_ok,
+        };
+        let sync = Arc::new(SyncEngine::new(
+            meta.clone(),
+            creds.clone(),
+            logger.clone(),
+            blobs,
+            status.clone(),
+            policy,
+        ));
+        sync.start();
+        Ok(Arc::new(StorageClient {
+            root: PathBuf::new(),
+            meta,
+            creds,
+            logger,
+            sync,
+            status,
             pending_tokens: Mutex::new(HashMap::new()),
             last_redirect: Mutex::new(None),
         }))
@@ -232,6 +292,7 @@ impl StorageClient {
 
     /// Persist a provider and register its connector. Verification happens
     /// before any row is written, so failed credentials leave no provider.
+    #[cfg(feature = "native")]
     pub fn connect(&self, request: ConnectRequest) -> Result<String> {
         let info = require_kind(&request.kind)?;
         // `connect_icloud` decides availability by probing the bridge, so the
@@ -256,6 +317,64 @@ impl StorageClient {
         }
     }
 
+    /// Web build: only WebDAV is in scope, and even it is local-first — the
+    /// provider row and credentials persist so the queue, records, and privacy
+    /// lock are real, but remote flush needs the host transport (step 2), so the
+    /// connector resolves to typed-unavailable. Every other kind reports the same.
+    #[cfg(not(feature = "native"))]
+    pub fn connect(&self, request: ConnectRequest) -> Result<String> {
+        let info = require_kind(&request.kind)?;
+        if request.kind == "webdav" {
+            return self.connect_webdav_local(&request);
+        }
+        Err(KdError::unavailable(format!(
+            "{} is not reachable from the web build yet: the host transport (step 2) is required",
+            info.display_name
+        )))
+    }
+
+    #[cfg(not(feature = "native"))]
+    fn connect_webdav_local(&self, request: &ConnectRequest) -> Result<String> {
+        let endpoint = request
+            .endpoint
+            .clone()
+            .filter(|e| !e.trim().is_empty())
+            .ok_or_else(|| KdError::invalid("WebDAV endpoint is required"))?;
+        let username = request
+            .username
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+            .ok_or_else(|| KdError::invalid("WebDAV username is required"))?;
+        let password = request
+            .password
+            .clone()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| KdError::invalid("WebDAV password is required"))?;
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let cred_ref = format!("kd-{id}");
+        store_json(
+            &*self.creds,
+            &cred_ref,
+            &WebDavCredential {
+                endpoint,
+                username,
+                password,
+            },
+        )?;
+        let mut provider = ProviderConfig::new(
+            &id,
+            "webdav",
+            request.label.as_deref().unwrap_or("WebDAV / NAS"),
+            "basic",
+            Some(cred_ref),
+        );
+        provider.status = PROVIDER_CONNECTED.to_string();
+        self.meta.upsert_provider(&provider)?;
+        Ok(id)
+    }
+
+    #[cfg(feature = "native")]
     fn connect_webdav(&self, request: &ConnectRequest) -> Result<String> {
         let endpoint = request
             .endpoint
@@ -304,6 +423,7 @@ impl StorageClient {
         Ok(id)
     }
 
+    #[cfg(feature = "native")]
     fn connect_google(&self, request: &ConnectRequest) -> Result<String> {
         // Tokens may have been persisted by `oauth_complete` in this process or
         // by a previous one that crashed before `connect` ran. The pending key
@@ -344,6 +464,7 @@ impl StorageClient {
         Ok(id)
     }
 
+    #[cfg(feature = "native")]
     fn connect_onedrive(&self, request: &ConnectRequest) -> Result<String> {
         let pending_ref = pending_oauth_ref("onedrive");
         let from_memory = self
@@ -378,6 +499,7 @@ impl StorageClient {
         Ok(id)
     }
 
+    #[cfg(feature = "native")]
     fn connect_huawei(&self, request: &ConnectRequest) -> Result<String> {
         let pending_ref = pending_oauth_ref("huawei_drive");
         let from_memory = self
@@ -415,6 +537,7 @@ impl StorageClient {
     /// iCloud has no credentials to collect: the OS holds the account and the
     /// bridge holds the container, so "connect" verifies the container is
     /// reachable and then persists an `icloud_container` provider row.
+    #[cfg(feature = "native")]
     fn connect_icloud(&self, request: &ConnectRequest) -> Result<String> {
         let connector = ICloudConnector::new();
         let probe = connector.probe()?;
@@ -456,6 +579,7 @@ impl StorageClient {
         Ok(())
     }
 
+    #[cfg(feature = "native")]
     pub fn oauth_start(&self, kind: &str) -> Result<String> {
         let client_id = self.oauth_client_id(kind)?;
         let config = self.oauth_config(kind, &client_id)?;
@@ -467,6 +591,7 @@ impl StorageClient {
         Ok(url)
     }
 
+    #[cfg(feature = "native")]
     fn oauth_client_id(&self, kind: &str) -> Result<String> {
         let resolved = match kind {
             "google_drive" => google_client_id(),
@@ -481,6 +606,7 @@ impl StorageClient {
         })
     }
 
+    #[cfg(feature = "native")]
     fn oauth_config(&self, kind: &str, client_id: &str) -> Result<OAuthClientConfig> {
         match kind {
             "google_drive" => Ok(OAuthClientConfig::google(client_id)),
@@ -492,6 +618,7 @@ impl StorageClient {
         }
     }
 
+    #[cfg(feature = "native")]
     pub fn oauth_complete(&self, redirect_url: &str) -> Result<()> {
         let (code, state) = parse_redirect(redirect_url)?;
         let kind = {
@@ -549,6 +676,23 @@ impl StorageClient {
         Ok(())
     }
 
+    /// Web build: OAuth sign-in runs through the native PKCE connectors, which the
+    /// browser build does not compile. These methods stay present for the C ABI but
+    /// report the honest typed-unavailable boundary (step 2 host transport).
+    #[cfg(not(feature = "native"))]
+    pub fn oauth_start(&self, _kind: &str) -> Result<String> {
+        Err(KdError::unavailable(
+            "OAuth sign-in is not available in the web build yet (requires the host transport)",
+        ))
+    }
+
+    #[cfg(not(feature = "native"))]
+    pub fn oauth_complete(&self, _redirect_url: &str) -> Result<()> {
+        Err(KdError::unavailable(
+            "OAuth sign-in is not available in the web build yet (requires the host transport)",
+        ))
+    }
+
     fn require_provider(&self, provider_id: &str) -> Result<ProviderConfig> {
         self.meta
             .get_provider(provider_id)?
@@ -586,11 +730,8 @@ impl StorageClient {
 
         if let Some(record) = record.as_ref() {
             if let Some(content_ref) = record.content_ref.as_deref() {
-                let blob = self.sync.blob_path(content_ref);
-                if blob.exists() {
-                    return std::fs::read(blob).map_err(|err| {
-                        KdError::storage(format!("cannot read cached blob: {err}"))
-                    });
+                if self.sync.blob_exists(content_ref) {
+                    return self.sync.read_blob(content_ref);
                 }
             }
         }
@@ -647,6 +788,7 @@ impl StorageClient {
             })
             .collect();
 
+        #[cfg(feature = "native")]
         if let Ok(connector) = self.sync.connector_for(provider_id) {
             // Walk every remote page; connectors return an opaque `next` cursor
             // (OneDrive `@odata.nextLink`, Google `nextPageToken`) so listings
@@ -714,7 +856,7 @@ impl StorageClient {
             policy_version: POLICY_VERSION,
         });
         if let Some(content_ref) = record.content_ref.take() {
-            let _ = std::fs::remove_file(self.sync.blob_path(&content_ref));
+            let _ = self.sync.remove_blob(&content_ref);
         }
         record.state = STATE_LOCAL_DIRTY.to_string();
         record.local_mtime = now_ms();

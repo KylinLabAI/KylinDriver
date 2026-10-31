@@ -2,24 +2,34 @@
 //!
 //! Runs on one dedicated worker thread; no async runtime (tech_design.md §3.3/§4).
 
+#[cfg(feature = "native")]
 use crate::connector::cloud::{refresh_access_token, GoogleDriveConnector, OAuthClientConfig};
+#[cfg(feature = "native")]
 use crate::connector::huawei::HuaweiDriveConnector;
+#[cfg(feature = "native")]
 use crate::connector::icloud::ICloudConnector;
+#[cfg(feature = "native")]
 use crate::connector::webdav::WebDavConnector;
 use crate::connector::{Connector, UnavailableConnector};
-use crate::cred::{load_json, CredStore, OAuthCredential, WebDavCredential};
+use crate::content::BlobStore;
+use crate::cred::CredStore;
+#[cfg(feature = "native")]
+use crate::cred::{load_json, OAuthCredential, WebDavCredential};
 use crate::error::{KdCode, KdError, Result};
 use crate::logger::{Level, Logger};
 use crate::meta::MetaStore;
 use crate::model::*;
 use crate::vault::Vault;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "native")]
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, Weak};
+#[cfg(feature = "native")]
+use std::sync::Weak;
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "native")]
 use std::thread::{self, JoinHandle};
+#[cfg(feature = "native")]
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -39,6 +49,7 @@ impl Default for SyncPolicy {
     }
 }
 
+#[cfg(feature = "native")]
 #[derive(Debug, Clone)]
 struct SyncRequest {
     provider_id: Option<String>,
@@ -96,23 +107,38 @@ impl Default for StatusHub {
     }
 }
 
-/// The engine. One instance per client; owns the worker thread.
+/// The engine. One instance per client; owns a worker thread on the native build
+/// and is host-driven on the web build (the host calls `request_sync`).
 pub struct SyncEngine {
     meta: Arc<dyn MetaStore>,
+    // The connector builder reads creds on native; the web build has no connector
+    // transport yet, so this is retained but never read there.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     creds: Arc<dyn CredStore>,
     logger: Arc<dyn Logger>,
-    blobs_dir: PathBuf,
+    blobs: Arc<dyn BlobStore>,
     connectors: Mutex<HashMap<String, Arc<dyn Connector>>>,
     vaults: Mutex<HashMap<String, Arc<Vault>>>,
     status: Arc<StatusHub>,
+    // Drives the native worker's timer; unused in the host-driven web build.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     policy: SyncPolicy,
+    #[cfg(feature = "native")]
     tx: Sender<SyncRequest>,
+    #[cfg(feature = "native")]
     rx: Mutex<Option<Receiver<SyncRequest>>>,
+    #[cfg(feature = "native")]
     worker: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(feature = "native")]
     stop: Arc<AtomicBool>,
     /// Serializes queue flushes: the worker and API callers may both trigger
     /// one, and a queue item must never be processed twice concurrently.
     flush_lock: Mutex<()>,
+    /// Web build only: rejects a status callback that re-enters `request_sync`
+    /// for the whole pass (the flush leg holds `flush_lock`, the remote leg does
+    /// not, so a flag spanning both is the only complete guard).
+    #[cfg(not(feature = "native"))]
+    in_sync: AtomicBool,
 }
 
 impl SyncEngine {
@@ -120,25 +146,32 @@ impl SyncEngine {
         meta: Arc<dyn MetaStore>,
         creds: Arc<dyn CredStore>,
         logger: Arc<dyn Logger>,
-        blobs_dir: PathBuf,
+        blobs: Arc<dyn BlobStore>,
         status: Arc<StatusHub>,
         policy: SyncPolicy,
     ) -> SyncEngine {
+        #[cfg(feature = "native")]
         let (tx, rx) = channel();
         SyncEngine {
             meta,
             creds,
             logger,
-            blobs_dir,
+            blobs,
             connectors: Mutex::new(HashMap::new()),
             vaults: Mutex::new(HashMap::new()),
             status,
             policy,
+            #[cfg(feature = "native")]
             tx,
+            #[cfg(feature = "native")]
             rx: Mutex::new(Some(rx)),
+            #[cfg(feature = "native")]
             worker: Mutex::new(None),
+            #[cfg(feature = "native")]
             stop: Arc::new(AtomicBool::new(false)),
             flush_lock: Mutex::new(()),
+            #[cfg(not(feature = "native"))]
+            in_sync: AtomicBool::new(false),
         }
     }
 
@@ -146,10 +179,9 @@ impl SyncEngine {
         self.status.clone()
     }
 
-    pub fn blobs_dir(&self) -> &Path {
-        &self.blobs_dir
-    }
-
+    /// Native build: spawn the dedicated worker that drains the queue on a
+    /// timer and reacts to kicks.
+    #[cfg(feature = "native")]
     pub fn start(self: &Arc<Self>) {
         let Some(rx) = self.rx.lock().ok().and_then(|mut slot| slot.take()) else {
             return;
@@ -188,6 +220,12 @@ impl SyncEngine {
         }
     }
 
+    /// Web build: there is no background thread, so syncing is host-driven —
+    /// the host calls `sync`. Starting is a no-op.
+    #[cfg(not(feature = "native"))]
+    pub fn start(self: &Arc<Self>) {}
+
+    #[cfg(feature = "native")]
     pub fn kick(&self, provider_id: Option<&str>) -> Result<()> {
         self.tx
             .send(SyncRequest {
@@ -198,6 +236,14 @@ impl SyncEngine {
             .map_err(|_| KdError::internal("sync worker is not running"))
     }
 
+    /// Web build: the write is already durable in the in-memory store, and the
+    /// remote flush is host-driven (`request_sync`), so a kick is a no-op.
+    #[cfg(not(feature = "native"))]
+    pub fn kick(&self, _provider_id: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
     pub fn request_sync(&self, provider_id: &str, restore_probe: bool) -> Result<()> {
         self.tx
             .send(SyncRequest {
@@ -206,6 +252,33 @@ impl SyncEngine {
                 shutdown: false,
             })
             .map_err(|_| KdError::internal("sync worker is not running"))
+    }
+
+    /// Web build: run one inline flush + remote pass on the calling thread (no
+    /// worker). This mirrors the native worker's `handle_request`, which also does
+    /// both a queue drain and a `sync_pass`. Every provider resolves to a
+    /// typed-unavailable connector until the host transport (step 2) is wired, so
+    /// the pass always ends on a terminal status event and, when it must reach the
+    /// server, surfaces `KD_E_PROVIDER_UNAVAILABLE` rather than fabricating success.
+    #[cfg(not(feature = "native"))]
+    pub fn request_sync(&self, provider_id: &str, restore_probe: bool) -> Result<()> {
+        // `emit` runs the JS status callback synchronously, so a callback that
+        // re-enters `sync()` must not recurse through this pass — the remote-leg
+        // `sync_pass` emits fire with `flush_lock` free, so only a flag spanning
+        // the whole pass can reject the re-entry typed instead of overflowing the
+        // wasm stack.
+        if self.in_sync.swap(true, Ordering::AcqRel) {
+            return Err(KdError::internal("a sync pass is already running"));
+        }
+        struct PassGuard<'a>(&'a AtomicBool);
+        impl Drop for PassGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = PassGuard(&self.in_sync);
+        self.flush_all()?;
+        self.sync_pass(provider_id, restore_probe)
     }
 
     pub fn register_connector(&self, provider_id: &str, connector: Arc<dyn Connector>) {
@@ -248,6 +321,7 @@ impl SyncEngine {
     /// Drive also hold expiring OAuth tokens, but their silent refresh is part of
     /// the auth-renewal work (tech_design.md §5.3); until that lands an expired
     /// token surfaces as `KD_E_AUTH_REQUIRED` and the host re-runs sign-in.
+    #[cfg(feature = "native")]
     pub fn connector_for(&self, provider_id: &str) -> Result<Arc<dyn Connector>> {
         let provider = self.meta.get_provider(provider_id)?.ok_or_else(|| {
             KdError::not_found(format!("provider {provider_id} is not configured"))
@@ -342,6 +416,32 @@ impl SyncEngine {
         Ok(connector)
     }
 
+    /// Web build: there is no provider transport yet (that is step 2), so every
+    /// kind resolves to a typed-unavailable connector. The local-first pipeline —
+    /// put/get/list/delete, the durable queue, LWW, and the privacy lock — still
+    /// runs for real against the in-memory backends; only remote flush reports
+    /// `KD_E_PROVIDER_UNAVAILABLE`.
+    #[cfg(not(feature = "native"))]
+    pub fn connector_for(&self, provider_id: &str) -> Result<Arc<dyn Connector>> {
+        let provider = self.meta.get_provider(provider_id)?.ok_or_else(|| {
+            KdError::not_found(format!("provider {provider_id} is not configured"))
+        })?;
+        if let Some(cached) = self
+            .connectors
+            .lock()
+            .ok()
+            .and_then(|m| m.get(provider_id).cloned())
+        {
+            return Ok(cached);
+        }
+        let info = crate::connector::kind_info(&provider.kind)
+            .ok_or_else(|| KdError::invalid(format!("unknown provider kind: {}", provider.kind)))?;
+        let connector: Arc<dyn Connector> = Arc::new(UnavailableConnector::new(info));
+        self.register_connector(provider_id, connector.clone());
+        Ok(connector)
+    }
+
+    #[cfg(feature = "native")]
     fn handle_request(&self, request: SyncRequest) -> Result<()> {
         if request.restore_probe {
             if let Some(pid) = request.provider_id {
@@ -361,6 +461,7 @@ impl SyncEngine {
         Ok(())
     }
 
+    #[cfg(feature = "native")]
     fn periodic(&self) -> Result<()> {
         self.flush_all()?;
         for provider in self.meta.list_providers()? {
@@ -389,6 +490,16 @@ impl SyncEngine {
 
     /// Drain all due queue items once. Items stay queued on retryable failure.
     pub fn flush_all(&self) -> Result<()> {
+        // Web: `emit` runs a JS status callback synchronously, so a callback that
+        // re-enters `sync()` would deadlock this non-reentrant mutex (a wasm trap,
+        // not a catchable error). Try-lock and surface a typed internal error
+        // instead. Native keeps the blocking lock — its worker never re-enters.
+        #[cfg(not(feature = "native"))]
+        let _flush_guard = self
+            .flush_lock
+            .try_lock()
+            .map_err(|_| KdError::internal("a sync pass is already running"))?;
+        #[cfg(feature = "native")]
         let _flush_guard = self
             .flush_lock
             .lock()
@@ -512,7 +623,7 @@ impl SyncEngine {
                 self.meta.complete_queue(item.id)?;
                 if let Some(rec) = record {
                     if let Some(content_ref) = rec.content_ref {
-                        let _ = std::fs::remove_file(self.blob_path(&content_ref));
+                        let _ = self.remove_blob(&content_ref);
                     }
                 }
                 self.meta.delete_record(&item.provider_id, &item.path)?;
@@ -790,34 +901,26 @@ impl SyncEngine {
         vault.open(path, bytes)
     }
 
-    pub fn blob_path(&self, content_ref: &str) -> PathBuf {
-        self.blobs_dir.join(content_ref)
-    }
-
     pub fn read_blob(&self, content_ref: &str) -> Result<Vec<u8>> {
-        let path = self.blob_path(content_ref);
-        std::fs::read(&path).map_err(|_| KdError::storage(format!("blob {content_ref} is missing")))
+        self.blobs.read(content_ref)
     }
 
     pub fn write_blob(&self, bytes: &[u8]) -> Result<String> {
-        let digest = Sha256::digest(bytes);
-        let content_ref = format!("{:x}", digest);
-        let final_path = self.blob_path(&content_ref);
-        if final_path.exists() {
-            return Ok(content_ref);
-        }
-        std::fs::create_dir_all(&self.blobs_dir)?;
-        let tmp = self
-            .blobs_dir
-            .join(format!(".{}.{}.tmp", content_ref, uuid::Uuid::new_v4()));
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, &final_path)?;
-        Ok(content_ref)
+        self.blobs.write(bytes)
     }
 
-    /// Stop the worker and wait for it to exit. Idempotent: the client calls
-    /// this on close so the SQLite handle is released before `free` returns,
+    pub fn blob_exists(&self, content_ref: &str) -> bool {
+        self.blobs.exists(content_ref)
+    }
+
+    pub fn remove_blob(&self, content_ref: &str) -> Result<()> {
+        self.blobs.remove(content_ref)
+    }
+
+    /// Native: stop the worker and wait for it to exit. Idempotent: the client
+    /// calls this on close so the SQLite handle is released before `free` returns,
     /// even when the worker currently holds a temporary strong reference.
+    #[cfg(feature = "native")]
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.tx.send(SyncRequest {
@@ -832,6 +935,10 @@ impl SyncEngine {
             }
         }
     }
+
+    /// Web build: no worker thread to join.
+    #[cfg(not(feature = "native"))]
+    pub fn shutdown(&self) {}
 
     pub fn queue_stats(&self) -> Result<(u32, Option<i64>)> {
         self.meta.queue_stats()

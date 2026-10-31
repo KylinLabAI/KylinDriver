@@ -16,6 +16,10 @@ conflict, or crypto logic.
 | `go/` | Go hosts | Go module (`cgo`) |
 
 The core is delivered as prebuilt `os-arch` binaries; consumers never compile
-the Rust core themselves. `js-lite` runs the core compiled to
-`wasm32-unknown-unknown` and uses a host-callback metadata backend because
-SQLite is not available in the browser.
+the Rust core themselves. `js-lite` is the exception: it runs the core compiled
+to `wasm32-unknown-unknown` with in-memory metadata and blob backends (SQLite and
+`std::fs` are not available in the browser). Today it delivers the local-first core
+in memory — put/get/list, queue, LWW, and the privacy lock; remote provider I/O
+returns typed-unavailable until a host-`fetch` connector is registered (step 2), so
+no line here claims live cloud sync from the browser. See
+[`docs/js-lite-wasm-port.md`](../docs/js-lite-wasm-port.md).

@@ -1,5 +1,11 @@
 # js-lite (Web/WASM) wrapper — feasibility assessment
 
+> **Superseded — delivered.** This was the pre-implementation assessment. The core
+> WASM port it recommended has since landed; see
+> [`js-lite-wasm-port.md`](js-lite-wasm-port.md) for the delivered architecture and
+> how blockers B1–B6 were resolved. The analysis below is kept as the decision record
+> of *why* a dedicated port (not a thin wrapper) was required.
+
 - **Task:** TASK-405 — assess whether the `wrappers/js-lite` thin wrapper + UI
   bindings can be delivered, the way the Dart/Swift/Kotlin/Node/Go wrappers were.
 - **Scope of this document:** a feasibility decision, **not** an implementation.

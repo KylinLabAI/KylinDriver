@@ -13,6 +13,7 @@ use kylindriver::connector::huawei::HuaweiDriveConnector;
 use kylindriver::connector::icloud::ICloudConnector;
 use kylindriver::connector::webdav::WebDavConnector;
 use kylindriver::connector::Connector;
+use kylindriver::content::FsBlobStore;
 use kylindriver::cred::{load_json, store_json, CredStore, MemoryCredStore, OAuthCredential};
 use kylindriver::error::{KdCode, KdError, KD_E_BUFFER_TOO_SMALL, KD_E_INVALID_ARG, KD_OK};
 use kylindriver::logger::NullLogger;
@@ -302,7 +303,7 @@ fn stale_write_resolves_with_last_writer_wins() {
         meta.clone(),
         Arc::new(MemoryCredStore::new()),
         Arc::new(NullLogger),
-        dir.path().join("blobs"),
+        Arc::new(FsBlobStore::new(&dir.path().join("blobs")).unwrap()),
         Arc::new(StatusHub::new()),
         SyncPolicy {
             interval_ms: 0,
@@ -371,10 +372,10 @@ fn vault_seals_remote_bytes_and_roundtrips() {
         .get_record(provider, "secret.txt")
         .unwrap()
         .unwrap();
-    let blob = client
+    client
         .sync_engine()
-        .blob_path(record.content_ref.as_deref().unwrap());
-    std::fs::remove_file(&blob).unwrap();
+        .remove_blob(record.content_ref.as_deref().unwrap())
+        .unwrap();
     let mut cache_lost = record;
     cache_lost.content_ref = None;
     client.meta().upsert_record(&cache_lost).unwrap();

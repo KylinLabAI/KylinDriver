@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod connector;
+pub mod content;
 pub mod cred;
 pub mod error;
 // Every extern "C" entry point is a raw-pointer boundary whose contract is
@@ -24,6 +25,9 @@ pub use api::{
     normalize_path, ClientConfig, ConnectRequest, ListItem, ListPage, StorageClient, SyncOptions,
 };
 pub use connector::{Connector, KindInfo, KINDS};
+#[cfg(feature = "native")]
+pub use content::FsBlobStore;
+pub use content::{BlobStore, MemoryBlobStore};
 pub use error::{KdCode, KdError, Result};
 pub use logger::{Level, Logger};
 pub use model::{
