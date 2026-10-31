@@ -68,7 +68,13 @@ class FakeProvider:
         reset_state()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self._server.daemon_threads = True
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        # Keep the handle so `close()` can join it: the shared STATE is module
+        # level, so an in-flight request from THIS case that lands after the next
+        # case's `reset_state()` corrupts that case's remote state. Unjoined, that
+        # made E2E-CONFLICT-1 time out on slower hosts (deterministic on
+        # windows-x64, green on macOS and green in isolation).
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
 
     @property
     def url(self) -> str:
@@ -95,6 +101,8 @@ class FakeProvider:
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
+        # Drain the serve thread before the next case resets the shared state.
+        self._thread.join(timeout=5)
 
 
 class OutageThenProvider:
@@ -113,6 +121,7 @@ class OutageThenProvider:
         self.port = reserved.httpd.server_address[1]
         reserved.close()
         self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
         self.start()
 
     @property
@@ -124,13 +133,19 @@ class OutageThenProvider:
             return
         self._server = ThreadingHTTPServer(("127.0.0.1", self.port), self._handler)
         self._server.daemon_threads = True
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
 
     def stop(self) -> None:
         if self._server is None:
             return
         self._server.shutdown()
         self._server.server_close()
+        # Same drain as FakeProvider.close(): the shared STATE must not be
+        # written by this server after the next case resets it.
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
         self._server = None
 
     def bytes_of(self, path: str) -> bytes | None:
