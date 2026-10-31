@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -246,6 +247,42 @@ class E2ECore(unittest.TestCase):
         wait_for("remote version wins", lambda: provider.get("shared/notes.md") == b"remote wins")
         listed = provider.list("shared")["items"]
         self.assertEqual([item["path"] for item in listed], ["shared/notes.md"])
+        self.assertEqual(provider.get("shared/notes.md"), b"remote wins")
+
+    def test_edit_made_after_an_adopted_remote_change_loses(self) -> None:
+        """E2E-CONFLICT-1b (TODO-003): a local edit made after a sync pass
+        adopted an external remote change loses to that change.
+
+        Deterministic by construction — both syncs are explicit, so the outcome
+        does not depend on the worker's periodic pass landing inside the window
+        (the interleaving that made E2E-CONFLICT-1 flaky on windows-x64).
+        """
+        server = FakeProvider()
+        self.providers.append(server)
+        client = self.client("lww-adopted-remote")
+        provider = self.provider(client, "webdav", server.url, "Adopted NAS")
+
+        provider.put("shared/notes.md", b"local first")
+        wait_for("first upload", lambda: server.bytes_of("shared/notes.md") == b"local first")
+
+        # The provider copy is edited somewhere else (newer marker).
+        server.write_as_other_client("shared/notes.md", b"remote wins")
+
+        # Sync #1 adopts the external change (the clean reconcile branch).
+        provider.sync()
+        wait_for("adopt remote", lambda: provider.get("shared/notes.md") == b"remote wins")
+
+        # The local edit lands AFTER the adoption: per the option-(a) ruling it
+        # loses to the adopted remote instead of re-clobbering it.
+        provider.put("shared/notes.md", b"local second")
+        provider.sync()
+
+        # Observe the settled state across a bounded window: the queued edit
+        # (if the engine wrongly flushes it) lands within milliseconds.
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            self.assertEqual(provider.get("shared/notes.md"), b"remote wins")
+            time.sleep(0.05)
         self.assertEqual(provider.get("shared/notes.md"), b"remote wins")
 
     def test_last_writer_wins_lets_local_win_when_markers_tie(self) -> None:
