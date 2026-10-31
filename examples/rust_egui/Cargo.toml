@@ -1,0 +1,17 @@
+[package]
+name = "kylindriver-rust-egui"
+version = "0.1.0-dev"
+edition = "2021"
+publish = false
+description = "Minimal cross-platform egui test app integrating KylinDriver via the C ABI"
+
+# Standalone crate: intentionally NOT a member of the root workspace
+# (the core must build without any wrapper/example installed).
+[workspace]
+
+[dependencies]
+eframe = "0.29"
+serde_json = "1"
+
+[profile.release]
+strip = true
