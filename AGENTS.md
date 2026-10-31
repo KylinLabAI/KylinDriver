@@ -174,7 +174,7 @@ windows-2022 (`.github/workflows/ci.yml`). Never hand-run `cargo` in CI.
 
 - Required: Rust `stable` (from `rust-toolchain.toml`) and Python 3.11+.
   Wrapper toolchains only for the wrapper you touch: Flutter 3.47.x/Dart 3,
-  Swift 5.9+, JDK 17+, Node.js 20 LTS, Go 1.27+. The core needs no external CLI
+  Swift 5.9+, JDK 17+, Node.js 20 LTS, Go 1.22+. The core needs no external CLI
   at runtime.
 - `scripts/build.py build` preflights `cargo --version` and `rustc --version`
   before compiling; there is no separate install script.

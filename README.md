@@ -95,7 +95,7 @@ Work on only the layer you need:
 | **Node wrapper** (`wrappers/node`) | Node.js 20 LTS |
 | **Web wrapper** (`wrappers/js-lite`) | Node.js 20 LTS + the `wasm32-unknown-unknown` Rust target |
 | **Python wrapper** (`wrappers/python`) | Python 3.11+ |
-| **Go wrapper** (`wrappers/go`) | Go 1.27+ |
+| **Go wrapper** (`wrappers/go`) | Go 1.22+ and a C toolchain (`cgo`) |
 | **Build tooling / CI** | Python 3.11+ (stdlib only) |
 
 ### First run
