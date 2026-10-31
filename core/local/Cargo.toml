@@ -12,15 +12,21 @@ name = "kylindriver"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
-default = []
+# `native` is the single switch for the subsystems a browser cannot host: OS secure
+# store, SQLite metadata, on-disk blob cache, blocking HTTP, and the background sync
+# worker thread. It is on by default so every native build and the test gate are
+# unchanged; the web target builds with `--no-default-features`, which drops
+# `rusqlite`/`reqwest` from the graph and selects the in-memory host backends.
+default = ["native"]
+native = ["rusqlite", "reqwest"]
 # Link the Swift CloudKit bridge into Apple binaries (core/native/icloud).
 # Enabled by `scripts/build.py build --with-icloud-bridge`; off by default so
 # non-Apple builds and the default test gate never need the Swift toolchain.
 icloud-bridge = []
 
 [dependencies]
-rusqlite = { version = "0.32", features = ["bundled"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "json"], optional = true }
 aes-gcm = "0.10"
 argon2 = "0.5"
 rand = "0.8"
@@ -32,6 +38,16 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 httpdate = "1"
 percent-encoding = "2"
+
+# The browser has no OS randomness source, so `getrandom` needs the `js` backend and
+# `uuid` v4 needs an RNG that resolves through it. Enabling `js` on the shared
+# `getrandom` version flips `rand`/`uuid` onto the wasm path under feature unification.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+uuid = { version = "1", features = ["js"] }
+# `std::time::SystemTime::now()` panics on wasm32-unknown-unknown, so the wall clock
+# comes from the browser through `Date.now()`.
+js-sys = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }

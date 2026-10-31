@@ -1,8 +1,14 @@
 //! Provider connectors behind one trait (tech_design.md §3.3).
 
+// The reqwest-based connectors need sockets and threads, which the browser/WASM
+// build does not have, so they are native-only. `icloud` has no network dependency
+// (a host bridge) and stays compiled so `runtime_probe` can answer availability.
+#[cfg(feature = "native")]
 pub mod cloud;
+#[cfg(feature = "native")]
 pub mod huawei;
 pub mod icloud;
+#[cfg(feature = "native")]
 pub mod webdav;
 
 use crate::error::{KdError, Result};

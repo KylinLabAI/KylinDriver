@@ -44,7 +44,7 @@
     { "id": "E2E-CONFLICT-4", "tag": "full", "status": "covered-at-integration", "test": "stale_write_resolves_with_last_writer_wins", "note": "412 If-Match -> KD_E_STALE -> LWW re-decision is the sync-engine integration layer" },
     { "id": "E2E-XLANG-1", "tag": "core", "status": "e2e-pass-partial", "test": "test_e2e_core.py + test_e2e_abi_smoke.py", "note": "byte-identical get results verified across the two shipped entries (C ABI and Python) on the same golden input incl. unicode paths; Go/Node/Flutter/Dart/Kotlin wrappers are pending-wrapper" },
     { "id": "E2E-XLANG-2", "tag": "full", "status": "covered-at-integration", "note": "typed error mapping consistency is asserted in the wrapper E2E (KD_E_INVALID_ARG / KD_E_AUTH_REQUIRED / KD_E_VAULT) and the Rust error layer" },
-    { "id": "E2E-XLANG-3", "tag": "full", "status": "pending-wrapper", "note": "js-lite (wasm) wrapper is TASK-405" },
+    { "id": "E2E-XLANG-3", "tag": "full", "status": "e2e-pass-partial", "test": "wrappers/js-lite/test/smoke.test.mjs", "note": "js-lite (wasm) wrapper landed for TASK-405: local-first put/get/list, typed-unavailable boundary (code 4), sync problem card, vault rejection (code 8), and byte-identical §4.1/§4.6 copy run under `node --test`; remote provider flush stays KD_E_PROVIDER_UNAVAILABLE pending the step-2 host-fetch connector" },
     { "id": "E2E-ISOLATION-1", "tag": "core", "status": "e2e-pass", "test": "test_two_clients_keep_separate_local_state" },
     { "id": "E2E-ISOLATION-2", "tag": "full", "status": "covered-at-integration", "test": "two_clients_keep_separate_metadata_and_blobs" },
     { "id": "E2E-QUICKSTART-1", "tag": "core", "status": "pending-ui", "note": "needs a fresh machine without a Rust toolchain plus the drop-in chooser/status snippets" },
@@ -57,10 +57,10 @@
   "coverage": {
     "total": 41,
     "e2e-pass": 12,
-    "e2e-pass-partial": 6,
+    "e2e-pass-partial": 8,
     "covered-at-integration": 8,
-    "pending-platform": 5,
-    "pending-wrapper": 2,
+    "pending-platform": 4,
+    "pending-wrapper": 1,
     "pending-ui": 4,
     "pending-credentialed-smoke": 3,
     "pending-baseline": 1

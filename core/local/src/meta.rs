@@ -1,11 +1,15 @@
 //! Metadata store: SQLite on native, host-callback KV on wasm (tech_design.md §2.1).
 
 use crate::error::{KdError, Result};
-use crate::model::{now_ms, ChunkManifest, ProviderConfig, QueueItem, Record, SCHEMA_VERSION};
+#[cfg(feature = "native")]
+use crate::model::SCHEMA_VERSION;
+use crate::model::{now_ms, ChunkManifest, ProviderConfig, QueueItem, Record};
+#[cfg(feature = "native")]
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::HashMap;
+#[cfg(feature = "native")]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -47,6 +51,7 @@ pub trait MetaStore: Send + Sync {
     fn complete_and_upsert(&self, id: i64, r: &Record) -> Result<()>;
 }
 
+#[cfg(feature = "native")]
 const DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
   key          TEXT PRIMARY KEY,
@@ -113,6 +118,7 @@ CREATE TABLE IF NOT EXISTS chunk_manifests (
 ) STRICT;
 "#;
 
+#[cfg(feature = "native")]
 fn row_to_record(row: &Row<'_>) -> rusqlite::Result<Record> {
     Ok(Record {
         provider_id: row.get(0)?,
@@ -128,6 +134,7 @@ fn row_to_record(row: &Row<'_>) -> rusqlite::Result<Record> {
     })
 }
 
+#[cfg(feature = "native")]
 fn row_to_provider(row: &Row<'_>) -> rusqlite::Result<ProviderConfig> {
     Ok(ProviderConfig {
         id: row.get(0)?,
@@ -144,6 +151,7 @@ fn row_to_provider(row: &Row<'_>) -> rusqlite::Result<ProviderConfig> {
     })
 }
 
+#[cfg(feature = "native")]
 fn row_to_queue(row: &Row<'_>) -> rusqlite::Result<QueueItem> {
     Ok(QueueItem {
         id: row.get(0)?,
@@ -160,11 +168,13 @@ fn row_to_queue(row: &Row<'_>) -> rusqlite::Result<QueueItem> {
 }
 
 /// SQLite-backed metadata store (native backend).
+#[cfg(feature = "native")]
 pub struct SqliteStore {
     conn: Mutex<Connection>,
     path: PathBuf,
 }
 
+#[cfg(feature = "native")]
 impl SqliteStore {
     pub fn open(path: &Path) -> Result<SqliteStore> {
         if let Some(parent) = path.parent() {
@@ -239,6 +249,7 @@ impl SqliteStore {
     }
 }
 
+#[cfg(feature = "native")]
 fn upsert_record_conn(conn: &Connection, r: &Record) -> Result<()> {
     conn.execute(
         "INSERT INTO records
@@ -270,6 +281,7 @@ fn upsert_record_conn(conn: &Connection, r: &Record) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native")]
 fn enqueue_conn(conn: &Connection, item: &QueueItem) -> Result<i64> {
     let existing: Option<i64> = conn
         .query_row(
@@ -308,6 +320,7 @@ fn enqueue_conn(conn: &Connection, item: &QueueItem) -> Result<i64> {
     Ok(conn.last_insert_rowid())
 }
 
+#[cfg(feature = "native")]
 impl MetaStore for SqliteStore {
     fn get_record(&self, pid: &str, path: &str) -> Result<Option<Record>> {
         self.with_conn(|conn| {
@@ -919,6 +932,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn sqlite_migration_creates_schema_and_bootstrap_rows() {
         let store = SqliteStore::open_in_memory().unwrap();
@@ -933,6 +947,7 @@ mod tests {
         assert!(store.get_meta("client_id").unwrap().is_some());
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn sqlite_reopen_preserves_rows() {
         let dir = tempfile::tempdir().unwrap();
@@ -948,6 +963,7 @@ mod tests {
         assert_eq!(rec.state, STATE_LOCAL_DIRTY);
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn sqlite_queue_coalesces_put() {
         let store = SqliteStore::open_in_memory().unwrap();
@@ -977,6 +993,7 @@ mod tests {
         assert_eq!(due[0].content_ref.as_deref(), Some("b2"));
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn sqlite_record_and_queue_are_transactional() {
         let store = SqliteStore::open_in_memory().unwrap();

@@ -1,0 +1,22 @@
+{
+  "name": "kylindriver-js-lite",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Thin JavaScript (WASM) wrapper over the KylinDriver core, compiled to wasm32-unknown-unknown.",
+  "main": "pkg/kylindriver_js_lite.js",
+  "exports": {
+    ".": "./pkg/kylindriver_js_lite.js",
+    "./ui/chooser": "./ui/chooser.js",
+    "./ui/status-card": "./ui/status-card.js"
+  },
+  "scripts": {
+    "build": "./build-wasm.sh",
+    "test": "node --test test/*.test.mjs"
+  },
+  "files": ["pkg", "ui"],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://gitee.com/KylinLab/KylinDriver"
+  }
+}

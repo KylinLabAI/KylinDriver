@@ -1,0 +1,255 @@
+//! Thin JavaScript (WASM) binding over the KylinDriver core.
+//!
+//! This is NOT a `kd_*` C-ABI wrapper: it compiles the core itself to
+//! `wasm32-unknown-unknown` and exposes a small object API. The core runs its
+//! full local-first pipeline in process memory (put/get/list/delete, the durable
+//! queue, LWW, and the zero-knowledge privacy lock). Live provider HTTP is not
+//! wired in this build — every connector resolves to a typed-unavailable seam and
+//! reports `KD_E_PROVIDER_UNAVAILABLE` until the host transport (step 2) lands.
+//! See `docs/js-lite-wasm-port.md` for the honest capability boundary.
+//!
+//! Structured returns are native JS objects (parsed from JSON on the seam); the
+//! `§4.1` chooser and `§4.6` status-card copy lives in `ui/` and is byte-identical
+//! to the other wrappers.
+
+use kylindriver::api::{ClientConfig, ConnectRequest, StorageClient, SyncOptions};
+use kylindriver::error::KdError;
+use kylindriver::model::StatusEvent;
+use kylindriver::sync::StatusSink;
+use serde_json::json;
+use std::sync::Arc;
+use wasm_bindgen::prelude::*;
+
+/// Convert a core typed error into a JS `Error` that carries the stable ABI
+/// `code` (so `KD_E_PROVIDER_UNAVAILABLE`, `KD_E_AUTH_REQUIRED`, … survive the
+/// seam) with the symbol name in the message.
+fn to_js(err: KdError) -> JsValue {
+    let message = format!("[{}] {}", err.code, err.message);
+    let error: JsValue = js_sys::Error::new(&message).into();
+    let _ = js_sys::Reflect::set(
+        &error,
+        &JsValue::from_str("code"),
+        &JsValue::from_f64(err.code.as_i32() as f64),
+    );
+    error
+}
+
+/// Parse a `serde_json` value into a native JS object for the return seam.
+fn to_js_value(value: serde_json::Value) -> JsValue {
+    js_sys::JSON::parse(&value.to_string()).unwrap_or(JsValue::NULL)
+}
+
+/// The `§4.6` card shape the core's event maps onto: a numeric `kind`
+/// (Idle 0 / Syncing 1 / Progress 2 / Error 3 / AuthRequired 4) and a numeric
+/// `errorCode` matching the C ABI table.
+fn status_json(event: &StatusEvent) -> serde_json::Value {
+    json!({
+        "kind": event.kind as i32,
+        "providerId": event.provider_id,
+        "pending": event.pending,
+        "total": event.total,
+        "errorCode": event.error_code,
+        "message": event.message,
+    })
+}
+
+/// Status sink that forwards each retained event to a JS callback as an object.
+///
+/// `js_sys::Function` is neither `Send` nor `Sync`, but the wasm32 target is
+/// single-threaded and the core emits only on the JS thread that drives it, so the
+/// unsafe impls below are sound for this build (the native core never uses this
+/// sink). Keeping the guard here means the web API can subscribe just like the
+/// native `kd_status_subscribe`.
+struct JsStatusSink {
+    cb: js_sys::Function,
+}
+
+// SAFETY: see the type comment — single-threaded wasm, emit fires only on the
+// JS thread that called into the client.
+unsafe impl Send for JsStatusSink {}
+// SAFETY: as above.
+unsafe impl Sync for JsStatusSink {}
+
+impl StatusSink for JsStatusSink {
+    fn emit(&self, event: &StatusEvent) {
+        let value = to_js_value(status_json(event));
+        let _ = self.cb.call1(&JsValue::NULL, &value);
+    }
+}
+
+/// A client instance: owns the in-memory core pipeline for one browser session.
+#[wasm_bindgen]
+pub struct KdClient {
+    inner: Arc<StorageClient>,
+}
+
+#[wasm_bindgen]
+impl KdClient {
+    /// Build a client. The web build has no filesystem, so `data_dir` is unused
+    /// and everything lives in process memory.
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Result<KdClient, JsValue> {
+        let config = ClientConfig::new("");
+        let inner = StorageClient::new(config).map_err(to_js)?;
+        Ok(KdClient { inner })
+    }
+
+    /// The compiled-in provider registry, for the `§4.1` chooser. `available` here
+    /// means "connectable in THIS web build", i.e. WebDAV only: the OAuth/cloud
+    /// kinds are backed by `reqwest` connectors that are not compiled for wasm, so
+    /// they are reported `available: false` (greyed in the UI) until the step-2 host
+    /// transport lands. `connect()` is the source of truth for this boundary.
+    pub fn providers(&self) -> JsValue {
+        let rows: Vec<serde_json::Value> = kylindriver::KINDS
+            .iter()
+            .map(|k| {
+                json!({
+                    "kind": k.kind,
+                    "label": k.label,
+                    "displayName": k.display_name,
+                    "authKind": k.auth_kind,
+                    "available": k.available && k.kind == "webdav",
+                    "detail": k.detail,
+                })
+            })
+            .collect();
+        to_js_value(json!(rows))
+    }
+
+    /// Runtime availability for one kind, honest for the web build: only `webdav`
+    /// can connect here, so every other kind reports `available: false` (see
+    /// [`KdClient::providers`]).
+    pub fn probe(&self, kind: &str) -> Result<JsValue, JsValue> {
+        let info = self.inner.probe(kind).map_err(to_js)?;
+        Ok(to_js_value(json!({
+            "kind": info.kind,
+            "label": info.label,
+            "available": info.available && info.kind == "webdav",
+            "detail": info.detail,
+        })))
+    }
+
+    /// Generic connect for a chooser pick. In the web build only `webdav`
+    /// persists a provider row (local-first, no live verification); every other
+    /// kind reports the honest typed-unavailable boundary (step 2 host transport).
+    pub fn connect(
+        &self,
+        kind: &str,
+        label: Option<String>,
+        endpoint: Option<String>,
+        username: Option<String>,
+        password: Option<String>,
+    ) -> Result<String, JsValue> {
+        let request = ConnectRequest {
+            kind: kind.to_string(),
+            label,
+            endpoint,
+            username,
+            password,
+        };
+        self.inner.connect(request).map_err(to_js)
+    }
+
+    /// Convenience wrapper for the WebDAV chooser row.
+    pub fn connect_webdav(
+        &self,
+        endpoint: &str,
+        username: &str,
+        password: &str,
+        label: Option<String>,
+    ) -> Result<String, JsValue> {
+        self.connect("webdav", label, Some(endpoint.into()), Some(username.into()), Some(password.into()))
+    }
+
+    /// Store bytes at `uri`. Real in the web build: the content is written to the
+    /// in-memory blob store and a durable queue item is enqueued.
+    pub fn put(&self, provider_id: &str, uri: &str, data: &[u8]) -> Result<(), JsValue> {
+        self.inner.put(provider_id, uri, data).map_err(to_js)
+    }
+
+    /// Read bytes at `uri`. A prior `put` (or a cached download) is served from
+    /// the in-memory store; a not-yet-cached read surfaces the typed-unavailable
+    /// connector boundary.
+    pub fn get(&self, provider_id: &str, uri: &str) -> Result<Vec<u8>, JsValue> {
+        self.inner.get(provider_id, uri).map_err(to_js)
+    }
+
+    /// List the provider's records (local view in the web build; the remote walk
+    /// needs the step-2 transport). Returns `{ items: [...], next: null }`.
+    pub fn list(&self, provider_id: &str, prefix: &str) -> Result<JsValue, JsValue> {
+        let page = self.inner.list(provider_id, prefix).map_err(to_js)?;
+        Ok(to_js_value(json!({
+            "items": page
+                .items
+                .iter()
+                .map(|i| json!({
+                    "path": i.path,
+                    "size": i.size,
+                    "state": i.state,
+                    "marker": i.marker,
+                    "local": i.local,
+                }))
+                .collect::<Vec<_>>(),
+            "next": page.next,
+        })))
+    }
+
+    pub fn delete(&self, provider_id: &str, uri: &str) -> Result<(), JsValue> {
+        self.inner.delete(provider_id, uri).map_err(to_js)
+    }
+
+    /// Attempt a sync pass. On wasm it flushes the durable queue against the
+    /// typed-unavailable connector, so the pass reports the boundary on the
+    /// status hub rather than hanging.
+    pub fn sync(&self, provider_id: &str, restore_probe: bool) -> Result<(), JsValue> {
+        self.inner
+            .sync(provider_id, SyncOptions { restore_probe })
+            .map_err(to_js)
+    }
+
+    pub fn disconnect(&self, provider_id: &str) -> Result<(), JsValue> {
+        self.inner.disconnect(provider_id).map_err(to_js)
+    }
+
+    /// Queue depth: `{ pending, nextRetryAt }`.
+    pub fn queue_stats(&self) -> Result<JsValue, JsValue> {
+        let (pending, next) = self.inner.queue_stats().map_err(to_js)?;
+        Ok(to_js_value(json!({ "pending": pending, "nextRetryAt": next })))
+    }
+
+    /// Enable the zero-knowledge privacy lock (AES-GCM + Argon2) for a provider.
+    pub fn vault_enable(&self, provider_id: &str, passphrase: &str) -> Result<(), JsValue> {
+        self.inner.vault_enable(provider_id, passphrase).map_err(to_js)
+    }
+
+    pub fn vault_disable(&self, provider_id: &str, passphrase: &str) -> Result<(), JsValue> {
+        self.inner.vault_disable(provider_id, passphrase).map_err(to_js)
+    }
+
+    pub fn vault_status(&self, provider_id: &str) -> Result<bool, JsValue> {
+        self.inner.vault_status(provider_id).map_err(to_js)
+    }
+
+    /// The last status event the core retained, as a `§4.6` card object, or null.
+    pub fn last_status(&self) -> JsValue {
+        match self.inner.last_status() {
+            Some(event) => to_js_value(status_json(&event)),
+            None => JsValue::NULL,
+        }
+    }
+
+    /// Subscribe to status events (drives the `§4.6` card reactively). The callback
+    /// receives the same object shape as `last_status()`.
+    pub fn subscribe_status(&self, cb: js_sys::Function) {
+        self.inner.status_subscribe(Some(Arc::new(JsStatusSink { cb })));
+    }
+
+    pub fn unsubscribe_status(&self) {
+        self.inner.status_subscribe(None);
+    }
+
+    /// Stable per-install client id, for multi-device diagnostics.
+    pub fn client_id(&self) -> Result<String, JsValue> {
+        self.inner.meta().client_id().map_err(to_js)
+    }
+}

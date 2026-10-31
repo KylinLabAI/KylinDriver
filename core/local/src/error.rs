@@ -159,6 +159,7 @@ impl std::error::Error for KdError {}
 
 pub type Result<T> = std::result::Result<T, KdError>;
 
+#[cfg(feature = "native")]
 impl From<rusqlite::Error> for KdError {
     fn from(err: rusqlite::Error) -> KdError {
         KdError::storage(format!("sqlite: {err}"))
@@ -183,6 +184,7 @@ impl From<url::ParseError> for KdError {
     }
 }
 
+#[cfg(feature = "native")]
 impl From<reqwest::Error> for KdError {
     fn from(err: reqwest::Error) -> KdError {
         KdError::network(format!("http: {err}"))

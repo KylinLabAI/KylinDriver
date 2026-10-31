@@ -2,6 +2,7 @@
 
 use crate::error::{KdError, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STATE_CLEAN: &str = "clean";
@@ -24,10 +25,19 @@ pub const POLICY_VERSION: i64 = 1;
 
 /// Unix milliseconds.
 pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // `SystemTime::now()` aborts on wasm32-unknown-unknown; the browser exposes
+        // the wall clock as milliseconds since the epoch through `Date.now()`.
+        js_sys::Date::now() as i64
+    }
 }
 
 /// Per-path sync state (tech_design.md §2.1.2.3).
