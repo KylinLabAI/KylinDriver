@@ -1,0 +1,33 @@
+{
+  "name": "@kylinlab/kylindriver",
+  "version": "0.1.0",
+  "description": "Node.js thin wrapper for the KylinDriver storage SDK (one C ABI, zero compute)",
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "lib/",
+    "native/",
+    "build.sh",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "sh build.sh",
+    "test": "sh test.sh"
+  },
+  "dependencies": {},
+  "keywords": [
+    "storage",
+    "sync",
+    "webdav",
+    "kylin-driver",
+    "napi"
+  ]
+}
