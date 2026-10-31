@@ -32,6 +32,14 @@ pub trait MetaStore: Send + Sync {
     ) -> Result<()>;
     fn queue_stats(&self) -> Result<(u32, Option<i64>)>;
 
+    /// Drop every pending write row for `(provider_id, path)` — the local
+    /// operations a sync pass has judged to lose (§6.4: a losing queued write
+    /// must never be flushed after the decision; `flush_item`'s conditional
+    /// write would otherwise succeed, because the record already carries the
+    /// adopted remote marker). Returns the dropped rows' blob content refs so
+    /// the caller can free them.
+    fn drop_pending_writes(&self, provider_id: &str, path: &str) -> Result<Vec<String>>;
+
     fn chunk_get(&self, pid: &str, path: &str) -> Result<Option<ChunkManifest>>;
     fn chunk_set(&self, m: &ChunkManifest) -> Result<()>;
 
@@ -393,6 +401,31 @@ impl MetaStore for SqliteStore {
         self.with_conn(|conn| {
             conn.execute("DELETE FROM queue_items WHERE id = ?1", params![id])?;
             Ok(())
+        })
+    }
+
+    fn drop_pending_writes(&self, provider_id: &str, path: &str) -> Result<Vec<String>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, content_ref FROM queue_items
+                 WHERE provider_id = ?1 AND path = ?2 AND op IN ('put', 'delete')",
+            )?;
+            let rows = stmt.query_map(params![provider_id, path], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            let mut ids = Vec::new();
+            let mut blobs = Vec::new();
+            for row in rows {
+                let (id, content_ref) = row?;
+                ids.push(id);
+                if let Some(content_ref) = content_ref {
+                    blobs.push(content_ref);
+                }
+            }
+            for id in &ids {
+                conn.execute("DELETE FROM queue_items WHERE id = ?1", params![id])?;
+            }
+            Ok(blobs)
         })
     }
 
@@ -792,6 +825,28 @@ impl MetaStore for HostKvStore {
         self.kv.del(&format!("q:{id}"))
     }
 
+    fn drop_pending_writes(&self, provider_id: &str, path: &str) -> Result<Vec<String>> {
+        let mut blobs = Vec::new();
+        let mut keys = Vec::new();
+        for key in self.kv.list("q:")? {
+            if let Some(item) = self.get_json::<QueueItem>(&key)? {
+                if item.provider_id == provider_id
+                    && item.path == path
+                    && (item.op == crate::model::OP_PUT || item.op == crate::model::OP_DELETE)
+                {
+                    if let Some(content_ref) = item.content_ref {
+                        blobs.push(content_ref);
+                    }
+                    keys.push(key);
+                }
+            }
+        }
+        for key in keys {
+            self.kv.del(&key)?;
+        }
+        Ok(blobs)
+    }
+
     fn fail_queue(
         &self,
         id: i64,
@@ -910,6 +965,55 @@ pub fn clock_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::model::{Record, STATE_CLEAN, STATE_LOCAL_DIRTY};
+
+    #[test]
+    fn drop_pending_writes_removes_only_that_paths_rows() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        provider(&store, "p1");
+        let item = |path: &str, op: &str, content: Option<String>| QueueItem {
+            id: 0,
+            provider_id: "p1".into(),
+            path: path.into(),
+            op: op.into(),
+            content_ref: content,
+            enqueued_at: now_ms(),
+            attempts: 0,
+            next_retry_at: None,
+            last_error: None,
+            client_id: new_client_id(),
+        };
+        store
+            .enqueue(item(
+                "shared/notes.md",
+                crate::model::OP_PUT,
+                Some("blob-a".into()),
+            ))
+            .unwrap();
+        store
+            .enqueue(item("shared/notes.md", crate::model::OP_DELETE, None))
+            .unwrap();
+        store
+            .enqueue(item(
+                "other/file.md",
+                crate::model::OP_PUT,
+                Some("blob-b".into()),
+            ))
+            .unwrap();
+
+        let dropped = store.drop_pending_writes("p1", "shared/notes.md").unwrap();
+        assert_eq!(dropped, vec!["blob-a".to_string()]);
+
+        // Only the untouched path's row survives; the losers are gone.
+        let due = store.due_queue(now_ms(), 100).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].path, "other/file.md");
+
+        // Dropping again is a no-op.
+        assert!(store
+            .drop_pending_writes("p1", "shared/notes.md")
+            .unwrap()
+            .is_empty());
+    }
 
     fn provider(store: &dyn MetaStore, id: &str) {
         store
