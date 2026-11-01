@@ -791,47 +791,20 @@ impl SyncEngine {
                     }
                 }
                 Some(mut rec) => {
-                    if rec.state == STATE_PENDING_DOWNLOAD
-                        || rec.is_clean()
-                        || (rec.state == STATE_CONFLICT_RESOLVED
-                            && rec.remote_marker != entry.marker)
-                    {
+                    if rec.state == STATE_PENDING_DOWNLOAD || rec.is_clean() {
                         let changed = rec.remote_marker != entry.marker;
                         if rec.state == STATE_PENDING_DOWNLOAD || changed {
                             if restore_probe && rec.state == STATE_PENDING_DOWNLOAD {
                                 restore_count += 1;
                                 continue;
                             }
-                            let was_pending = rec.state == STATE_PENDING_DOWNLOAD;
                             match self.download_into_cache(&provider, &*connector, &entry, &mut rec)
                             {
-                                Ok(()) => {
-                                    if was_pending {
-                                        // First content download (restore flow): no
-                                        // local state existed to conflict with.
-                                        self.meta.upsert_record(&rec)?;
-                                    } else {
-                                        // A remote change adopted without a local
-                                        // conflict decision (TODO-003, option a):
-                                        // keep the record marked until the next
-                                        // pass confirms it, so a local edit made
-                                        // inside this window loses to the adopted
-                                        // content instead of re-clobbering it.
-                                        rec.state = STATE_CONFLICT_RESOLVED.to_string();
-                                        self.meta.upsert_record(&rec)?;
-                                    }
-                                }
+                                Ok(()) => self.meta.upsert_record(&rec)?,
                                 Err(err) if err.code == KdCode::Vault => return Err(err),
                                 Err(_) => self.meta.upsert_record(&rec)?,
                             }
                         }
-                    } else if rec.state == STATE_CONFLICT_RESOLVED
-                        && rec.remote_marker == entry.marker
-                    {
-                        // The adopted change is confirmed current: the
-                        // "remote won" window closes and fresh edits win again.
-                        rec.state = STATE_CLEAN.to_string();
-                        self.meta.upsert_record(&rec)?;
                     } else if rec.is_local_dirty() && rec.remote_marker != entry.marker {
                         match Lww::decide(&rec, &entry) {
                             Winner::Remote => {

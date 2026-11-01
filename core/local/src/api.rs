@@ -705,25 +705,12 @@ impl StorageClient {
         let content_ref = self.sync.write_blob(data)?;
         let client_id = self.meta.client_id()?;
 
-        let existing = self.meta.get_record(provider_id, &path)?;
-        if let Some(current) = existing.as_ref() {
-            if current.state == STATE_CONFLICT_RESOLVED {
-                // Option (a) ruling (TODO-003): the local copy currently reflects
-                // a remote change that a sync pass adopted; an edit made inside
-                // this "remote won" window loses to the adopted content. Keep the
-                // adopted state — the next sync pass closes the window.
-                let _ = self.sync.remove_blob(&content_ref);
-                self.logger.log(
-                    crate::logger::Level::Info,
-                    "put",
-                    &format!("edit discarded inside remote-won window path={path}"),
-                );
-                return Ok(());
-            }
-        }
-        let mut record = existing.unwrap_or_else(|| {
-            Record::new_local(provider_id, &path, &content_ref, data.len() as i64)
-        });
+        let mut record = self
+            .meta
+            .get_record(provider_id, &path)?
+            .unwrap_or_else(|| {
+                Record::new_local(provider_id, &path, &content_ref, data.len() as i64)
+            });
         record.content_ref = Some(content_ref.clone());
         record.size = data.len() as i64;
         record.local_mtime = now_ms();
