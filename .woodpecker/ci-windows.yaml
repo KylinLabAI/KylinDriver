@@ -34,6 +34,11 @@ steps:
       PRODUCT: kylindriver
       SCRIPT: scripts/build.py
       OHOS_SDK_ROOT: 'C:\Users\kylin\dev-tools\ohos-sdk'
+      # cc-rs (rusqlite's bundled sqlite3.c) needs a C compiler for the ohos
+      # target: the OHOS SDK ships only .cmd wrappers (no bare clang on PATH),
+      # so point cc-rs at them explicitly — pipeline #6 died exactly there.
+      CC_aarch64_unknown_linux_ohos: 'C:\Users\kylin\dev-tools\ohos-sdk\native\llvm\bin\aarch64-unknown-linux-ohos-clang.cmd'
+      AR_aarch64_unknown_linux_ohos: 'C:\Users\kylin\dev-tools\ohos-sdk\native\llvm\bin\llvm-ar.exe'
     commands:
       - set "TAG=%RELEASE_TAG%"
       - if "%TAG%"=="" set "TAG=%CI_COMMIT_TAG%"
