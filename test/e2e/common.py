@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from uuid import uuid4
 
 REPO = Path(__file__).resolve().parents[2]
 BUILD = REPO / "build"
@@ -66,8 +67,21 @@ def packaged_library() -> Path:
 
 
 def runtime_dir(name: str) -> Path:
-    """Repo-scoped scratch dir inside the system temp folder, empty for this run."""
-    base = Path(tempfile.gettempdir()) / "KylinDriver" / "e2e" / name
+    """Repo-scoped scratch dir inside the system temp folder, empty for this run.
+
+    Unique per PROCESS (TODO-004): the base path used to be deterministic, so two
+    concurrent suite runs on the same host — or a killed run's orphan worker still
+    holding `meta.db` — collided on the same directory: `shutil.rmtree` died with
+    WinError 32 and every client write hit the 5 s SQLite busy timeout, crawling
+    passes past the `wait_for` budget (the windows-x64 flake). A per-process
+    suffix makes each run's scratch private.
+    """
+    base = (
+        Path(tempfile.gettempdir())
+        / "KylinDriver"
+        / "e2e"
+        / f"{name}-{os.getpid()}-{uuid4().hex[:8]}"
+    )
     # An interrupted earlier run leaves queued rows behind; reusing them silently
     # changes this run's expected counts, so every case starts from clean state.
     if base.exists():
