@@ -4,6 +4,10 @@
 .DS_Store
 *.swp
 
+# Local test-run logs (frun/drun wrappers redirect e2e output here; never committed)
+frun_*.log
+drun_*.log
+
 # Env / secrets
 .env
 .env.*
