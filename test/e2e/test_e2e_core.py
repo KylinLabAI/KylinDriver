@@ -230,11 +230,28 @@ class E2ECore(unittest.TestCase):
         server = FakeProvider()
         self.providers.append(server)
         client = self.client("lww-remote-wins")
+        # Subscribe BEFORE any write: the Idle event that settles the first
+        # put's pass fires within milliseconds of the upload.
+        status_events: list[dict] = []
+        client.on_status(status_events.append)
         provider = self.provider(client, "webdav", server.url, "Shared NAS")
 
         provider.put("shared/notes.md", b"local first")
         wait_for("first upload", lambda: server.bytes_of("shared/notes.md") == b"local first")
         first_marker = server.etag_of("shared/notes.md")
+
+        # Settle (TODO-003): the first put's sync pass must be complete before
+        # the external mutation, or the pass adopts the change mid-flight and
+        # the outcome depends on worker timing (the windows-x64 flake). The
+        # provider-level Idle (non-empty provider_id) fires after the pass's
+        # reconcile; the flush-leg Idle carries an empty provider_id and must
+        # not satisfy this wait (review round 3, blocker 1).
+        wait_for(
+            "first pass settles (Idle)",
+            lambda: any(
+                e["state"] == "idle" and e["provider_id"] for e in status_events
+            ),
+        )
 
         # The provider copy is edited somewhere else (newer marker).
         server.write_as_other_client("shared/notes.md", b"remote wins")

@@ -808,6 +808,17 @@ impl SyncEngine {
                     } else if rec.is_local_dirty() && rec.remote_marker != entry.marker {
                         match Lww::decide(&rec, &entry) {
                             Winner::Remote => {
+                                // The remote marker wins, so this record's queued
+                                // local writes are losers: drop the rows before any
+                                // flush re-uploads them (flush_item's conditional
+                                // write would succeed — the adopted record already
+                                // carries the remote marker), then adopt the remote
+                                // content.
+                                for content_ref in
+                                    self.meta.drop_pending_writes(&rec.provider_id, &rec.path)?
+                                {
+                                    let _ = self.remove_blob(&content_ref);
+                                }
                                 match self.download_into_cache(
                                     &provider,
                                     &*connector,
