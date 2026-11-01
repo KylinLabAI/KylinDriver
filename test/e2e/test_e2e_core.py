@@ -242,10 +242,15 @@ class E2ECore(unittest.TestCase):
 
         # Settle (TODO-003): the first put's sync pass must be complete before
         # the external mutation, or the pass adopts the change mid-flight and
-        # the outcome depends on worker timing (the windows-x64 flake).
+        # the outcome depends on worker timing (the windows-x64 flake). The
+        # provider-level Idle (non-empty provider_id) fires after the pass's
+        # reconcile; the flush-leg Idle carries an empty provider_id and must
+        # not satisfy this wait (review round 3, blocker 1).
         wait_for(
             "first pass settles (Idle)",
-            lambda: any(e["state"] == "idle" for e in status_events),
+            lambda: any(
+                e["state"] == "idle" and e["provider_id"] for e in status_events
+            ),
         )
 
         # The provider copy is edited somewhere else (newer marker).
@@ -258,39 +263,6 @@ class E2ECore(unittest.TestCase):
         wait_for("remote version wins", lambda: provider.get("shared/notes.md") == b"remote wins")
         listed = provider.list("shared")["items"]
         self.assertEqual([item["path"] for item in listed], ["shared/notes.md"])
-        self.assertEqual(provider.get("shared/notes.md"), b"remote wins")
-
-    def test_edit_made_after_an_adopted_remote_change_loses(self) -> None:
-        """E2E-CONFLICT-1b (TODO-003): the deterministic variant of
-        E2E-CONFLICT-1 — the external remote change is written only after the
-        first sync pass has fully settled, so the conflict decision never
-        depends on worker timing (the interleaving that made E2E-CONFLICT-1
-        flaky on windows-x64: a mid-pass adoption advanced the marker and the
-        later local edit re-clobbered the adopted winner).
-        """
-        server = FakeProvider()
-        self.providers.append(server)
-        client = self.client("lww-adopted-remote")
-        status_events: list[dict] = []
-        client.on_status(status_events.append)
-        provider = self.provider(client, "webdav", server.url, "Adopted NAS")
-
-        provider.put("shared/notes.md", b"local first")
-        wait_for("first upload", lambda: server.bytes_of("shared/notes.md") == b"local first")
-        wait_for(
-            "first pass settles (Idle)",
-            lambda: any(e["state"] == "idle" for e in status_events),
-        )
-
-        # The provider copy is edited somewhere else (newer marker) — now
-        # guaranteed to land after the pass, so the edit's base marker is the
-        # pre-change one and the conflict decision is deterministic.
-        server.write_as_other_client("shared/notes.md", b"remote wins")
-
-        # A local edit lands too; sync must prefer the newer remote marker.
-        provider.put("shared/notes.md", b"local second")
-        provider.sync()
-        wait_for("remote version wins", lambda: provider.get("shared/notes.md") == b"remote wins")
         self.assertEqual(provider.get("shared/notes.md"), b"remote wins")
 
     def test_last_writer_wins_lets_local_win_when_markers_tie(self) -> None:
