@@ -272,10 +272,28 @@ class E2ECore(unittest.TestCase):
         server = FakeProvider()
         self.providers.append(server)
         client = self.client("lww-local-wins")
+        # Subscribe BEFORE any write: the Idle event that settles the first
+        # put's pass fires within milliseconds of the upload.
+        status_events: list[dict] = []
+        client.on_status(status_events.append)
         provider = self.provider(client, "webdav", server.url, "Tie NAS")
 
         provider.put("shared/notes.md", b"remote untouched")
         wait_for("first upload", lambda: server.bytes_of("shared/notes.md") == b"remote untouched")
+
+        # Settle (TODO-003): the first put's sync pass must be complete before
+        # the second put, or the queued local write races the still-in-flight
+        # pass and the outcome depends on worker timing (the windows-x64 flake
+        # that made this case fail 1-in-3 runs). The provider-level Idle
+        # (non-empty provider_id) fires after the pass's reconcile; the
+        # flush-leg Idle carries an empty provider_id and must not satisfy
+        # this wait (review round 3, blocker 1).
+        wait_for(
+            "first pass settles (Idle)",
+            lambda: any(
+                e["state"] == "idle" and e["provider_id"] for e in status_events
+            ),
+        )
 
         provider.put("shared/notes.md", b"local second")
         provider.sync()
