@@ -22,7 +22,8 @@ leaves the device, so the storage provider only ever sees ciphertext.
   Drive. Every provider implements the same connector contract.
 - **Client-only OAuth 2.0 PKCE** — no backend is required; the integrating app
   supplies its own vendor credentials and tokens stay in the platform secure
-  store.
+  store. (Known limit: the OS secure store is unavailable on OHOS in v0.1 —
+  hosts there select the memory or file credential store.)
 - **Local-first and offline-capable** — durable local cache plus an offline
   write queue that flushes on reconnect without dropping writes.
 - **Predictable conflict rule** — Last-Write-Wins with the remote etag/version
