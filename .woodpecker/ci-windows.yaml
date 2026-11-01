@@ -39,6 +39,9 @@ steps:
       # so point cc-rs at them explicitly — pipeline #6 died exactly there.
       CC_aarch64_unknown_linux_ohos: 'C:\Users\kylin\dev-tools\ohos-sdk\native\llvm\bin\aarch64-unknown-linux-ohos-clang.cmd'
       AR_aarch64_unknown_linux_ohos: 'C:\Users\kylin\dev-tools\ohos-sdk\native\llvm\bin\llvm-ar.exe'
+      # rustc's default ohos linker is `cc` (absent on this agent) — point it at
+      # the same SDK wrapper (pipeline #8: sqlite3.c compiled, link failed).
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER: 'C:\Users\kylin\dev-tools\ohos-sdk\native\llvm\bin\aarch64-unknown-linux-ohos-clang.cmd'
     commands:
       - set "TAG=%RELEASE_TAG%"
       - if "%TAG%"=="" set "TAG=%CI_COMMIT_TAG%"
