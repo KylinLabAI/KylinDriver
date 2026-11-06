@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "description": "Conformance status of every shipped binding against test/case_lists/core.json. Managed by test/wrappers/test_wrapper_conformance.py: a wrapper directory without an entry fails the suite, so a new binding cannot ship without stating how it covers the shared corpus.",
+  "wrappers": [
+    {
+      "lang": "python",
+      "toolchain": "python",
+      "case_list": "in-process",
+      "entry": "test/wrappers/test_wrapper_conformance.py",
+      "note": "Runs the shared corpus through the ctypes binding and compares the observations with the raw C ABI run."
+    },
+    {
+      "lang": "node",
+      "toolchain": "node",
+      "case_list": "wrapper-suite",
+      "entry": "wrappers/node/test/test-integration.js",
+      "note": "The binding's own suite loads the shared corpus; run by `python scripts/build.py test --lang node`."
+    },
+    {
+      "lang": "js-lite",
+      "toolchain": "node",
+      "case_list": "pending",
+      "entry": "wrappers/js-lite/test/smoke.test.mjs",
+      "note": "WASM smoke covers local-first behaviour with its own fixtures; the shared corpus needs the wasm build staged by `build.py test --lang js-lite`."
+    },
+    {
+      "lang": "dart",
+      "toolchain": "flutter",
+      "case_list": "pending",
+      "entry": "wrappers/dart/test/kylindriver_test.dart",
+      "note": "Flutter binding suite covers the client/chooser surface; the shared corpus is not yet wired in."
+    },
+    {
+      "lang": "swift",
+      "toolchain": "swift",
+      "case_list": "pending",
+      "entry": "wrappers/swift/Tests/KylinDriverTests/IntegrationTests.swift",
+      "note": "Swift package integration suite covers the client surface; the shared corpus is not yet wired in."
+    },
+    {
+      "lang": "go",
+      "toolchain": "go",
+      "case_list": "pending",
+      "entry": "wrappers/go/test.sh",
+      "note": "cgo wrapper suite covers the client surface; the shared corpus is not yet wired in."
+    },
+    {
+      "lang": "kotlin",
+      "toolchain": "gradle",
+      "case_list": "pending",
+      "entry": "wrappers/kotlin/test.sh",
+      "note": "JNI wrapper suite covers the client surface; the shared corpus is not yet wired in."
+    }
+  ]
+}

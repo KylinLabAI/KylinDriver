@@ -283,6 +283,8 @@ ENVVAR = "KYLINDRIVER_LIBRARY"
 # ── Repo constants ─────────────────────────────────────────────────────────────
 HEADER = BUILD_ROOT / "include" / "kylindriver.h"
 CASE_LIST = REPO_ROOT / "test" / "case_lists" / "core.json"
+CORE_TESTS = REPO_ROOT / "test" / "core"
+WRAPPER_TESTS = REPO_ROOT / "test" / "wrappers"
 E2E_TESTS = REPO_ROOT / "test" / "e2e"
 PY_WRAPPER = REPO_ROOT / "wrappers" / "python"
 PY_TESTS = PY_WRAPPER / "tests"
@@ -773,8 +775,20 @@ def make_tarball(directory, destination):
 # ---------------------------------------------------------------------------
 
 
+# `flutter create` owns the Windows scaffolding headers of example apps; see check_headers().
+EXAMPLE_PLATFORM_HEADER = re.compile(r"examples/[^/]+/windows/")
+
+
 def check_headers():
-    """A handwritten C header is a defect: cbindgen owns ``kylindriver.h``."""
+    """A handwritten C header is a defect: cbindgen owns ``kylindriver.h``.
+
+    Example applications are exempt for their platform scaffolding
+    (``examples/*/windows/``): ``flutter create`` owns those headers
+    (``win32_window.h``, ``resource.h``, the generated plugin registrant) and the
+    example cannot build unless they are committed as sources. Everything else —
+    the core, every wrapper, and any other example header — stays guarded, so a
+    second declaration of the SDK's C surface still fails this gate.
+    """
     try:
         result = subprocess.run(["git", "ls-files", "*.h", "*.hpp"],
                                 cwd=str(REPO_ROOT), capture_output=True,
@@ -785,7 +799,10 @@ def check_headers():
     if result.returncode != 0:
         log("warning: git unavailable; skipping tracked-header drift check")
         return
-    files = [line for line in (result.stdout or "").splitlines() if line.strip()]
+    files = [
+        line for line in (result.stdout or "").splitlines()
+        if line.strip() and not EXAMPLE_PLATFORM_HEADER.match(line)
+    ]
     if files:
         fail("handwritten C headers are not allowed; cbindgen generates "
              "build/include/kylindriver.h:\n  " + "\n  ".join(files))
@@ -883,6 +900,39 @@ def python_wrapper_tests():
         env={"KYLINDRIVER_CRED_STORE": "memory", "PYTHONIOENCODING": "utf-8"})
 
 
+def _conformance_suite(suite_dir, label, platform_slug, config):
+    """Run a centralized conformance suite against the PACKAGED artifact.
+
+    `test/core` and `test/wrappers` both execute `test/case_lists/core.json`, so
+    they must see the same library a consumer installs — a build-tree binary
+    could carry an un-staged header or link flags the deliverable does not.
+    """
+    if not suite_dir.is_dir():
+        fail("missing %s conformance suite: %s" % (label, suite_dir))
+    if sys.version_info < (3, 11):
+        fail("the %s conformance suite requires Python 3.11+" % label)
+    lib = build_dir(platform_slug, config) / "lib" / library_name(platform_slug)
+    if not lib.is_file():
+        fail("no packaged artifact at %s; run `python scripts/build.py test --lang rust` "
+             "(%s conformance never trusts a build-tree binary)" % (lib, label))
+    run([sys.executable, "-m", "unittest", "discover", "-s", str(suite_dir), "-v"],
+        cwd=str(REPO_ROOT),
+        env={"KYLINDRIVER_CRED_STORE": "memory",
+             "KYLINDRIVER_LIBRARY": str(lib),
+             "KYLINDRIVER_CONFIG": config,
+             "PYTHONIOENCODING": "utf-8"})
+
+
+def core_conformance_tests(platform_slug, config):
+    """The shared corpus through the raw C ABI (test/core)."""
+    _conformance_suite(CORE_TESTS, "core", platform_slug, config)
+
+
+def wrapper_conformance_tests(platform_slug, config):
+    """Binding coverage registry and binding/ABI parity (test/wrappers)."""
+    _conformance_suite(WRAPPER_TESTS, "wrapper", platform_slug, config)
+
+
 def e2e_suite(platform_slug, config):
     """QA end-to-end suite against the PACKAGED artifact (never a build-tree binary)."""
     if not E2E_TESTS.is_dir():
@@ -965,6 +1015,8 @@ def _rust_test(base, platform_slug, config, version, allow_cross=False):
     # one even when the caller never ran `package` (CI runs `test` alone).
     _rust_package(base, platform_slug, config, version, allow_cross)
     validate_case_lists()
+    core_conformance_tests(platform_slug, config)
+    wrapper_conformance_tests(platform_slug, config)
     python_wrapper_tests()
     e2e_suite(platform_slug, config)
 
