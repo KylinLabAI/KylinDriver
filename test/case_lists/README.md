@@ -36,4 +36,6 @@ the same list ordering (tech_design.md §3.11, TASK-407/TASK-505).
 Cases run in file order. A runner must stop on the first mismatch and report the
 case `id`. `python scripts/build.py test` validates the corpus itself (schema,
 hashes, unique ids, error-code parity with the generated header and the Python
-binding).
+binding), then executes it through the raw C ABI (`test/core`) and compares the
+Python binding against those observations (`test/wrappers`). Each binding's
+conformance status is tracked in `test/wrappers/wrappers.json`.
