@@ -1,0 +1,21 @@
+name: kylindriver_example
+description: "Reference Flutter app for package:kylindriver — the pickProvider chooser and the StorageStatusCard indicator."
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.13.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+  kylindriver:
+    path: ../../wrappers/dart
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
