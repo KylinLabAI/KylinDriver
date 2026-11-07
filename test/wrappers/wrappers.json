@@ -54,30 +54,30 @@
     {
       "lang": "java",
       "toolchain": "gradle",
-      "case_list": "pending",
+      "case_list": "sample-runner",
       "entry": "samples/e2e/java/src/main/java/io/kylinlab/kylindriver/e2e/E2ERunner.java",
       "note": "JNA binding over the C ABI. `samples/sample-{win,mac,linux}-java-test` run the full corpus and write a report that diffs clean against the ABI reference."
     },
     {
       "lang": "kotlin",
       "toolchain": "gradle",
-      "case_list": "pending",
-      "entry": "wrappers/kotlin/test.sh",
-      "note": "JNI wrapper suite covers the client surface; the shared corpus is not yet wired in."
+      "case_list": "sample-runner",
+      "entry": "samples/sample-android-kotlin-test/app/src/main/kotlin/io/kylinlab/sampleandroid/AndroidE2ERunner.kt",
+      "note": "JNI shim + Kotlin facade. `samples/sample-android-kotlin-test` runs the shared corpus subset on Android and writes the same report document as every other language."
     },
     {
       "lang": "cpp",
       "toolchain": "cmake",
-      "case_list": "pending",
-      "entry": "wrappers/cpp/CMakeLists.txt",
-      "note": "Headerless thin wrapper (the generated header is the ABI). `samples/sample-{win,mac,linux}-cpp-test` run the full corpus and write a report that diffs clean against the ABI reference."
+      "case_list": "sample-runner",
+      "entry": "samples/e2e/c/kylindriver_e2e.c",
+      "note": "Headerless thin wrapper (the generated header is the ABI). `samples/sample-{win,mac,linux}-cpp-test` run the full corpus through `samples/e2e/c` and write a report that diffs clean against the ABI reference."
     },
     {
       "lang": "rust",
       "toolchain": "cargo",
-      "case_list": "pending",
-      "entry": "wrappers/rust/Cargo.toml",
-      "note": "`kylindriver-sys` is declarations only. `samples/sample-{win,mac,linux}-rust-test` run the full corpus and write a report that diffs clean against the ABI reference."
+      "case_list": "sample-runner",
+      "entry": "samples/e2e/rust/src/lib.rs",
+      "note": "`kylindriver-sys` is declarations only. `samples/sample-{win,mac,linux}-rust-test` run the full corpus through `samples/e2e/rust` and write a report that diffs clean against the ABI reference."
     }
   ]
 }
