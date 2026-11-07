@@ -323,16 +323,35 @@ class KdBindings {
   final KdErrorMessageDart errorMessage;
   final KdVersionDart version;
 
-  /// Loads `libkylindriver` from `KYLINDRIVER_LIBRARY` or a local build tree,
-  /// mirroring the search order of the Python reference wrapper.
+  /// Loads `libkylindriver` from `KYLINDRIVER_LIBRARY`, the mobile platform
+  /// loader, or a local build tree, mirroring the search order of the Python
+  /// reference wrapper.
   static KdBindings open({String? libraryPath}) {
-    final path = libraryPath ?? _defaultLibraryPath();
-    return KdBindings._(ffi.DynamicLibrary.open(path));
+    return KdBindings._(libraryPath != null
+        ? ffi.DynamicLibrary.open(libraryPath)
+        : _openPlatformLibrary());
+  }
+
+  static ffi.DynamicLibrary _openPlatformLibrary() {
+    final override = Platform.environment['KYLINDRIVER_LIBRARY'];
+    if (override != null && override.isNotEmpty) {
+      return ffi.DynamicLibrary.open(override);
+    }
+    if (Platform.isIOS) {
+      // iOS links the static XCFramework slice into the app binary, so the
+      // entry points live in the process image — Apple forbids side-loading a
+      // downloaded dylib.
+      return ffi.DynamicLibrary.process();
+    }
+    if (Platform.isAndroid) {
+      // `scripts/build.py` packages `libkylindriver.so` for `jniLibs/<abi>/`,
+      // which the loader resolves by bare name.
+      return ffi.DynamicLibrary.open('libkylindriver.so');
+    }
+    return ffi.DynamicLibrary.open(_defaultLibraryPath());
   }
 
   static String _defaultLibraryPath() {
-    final override = Platform.environment['KYLINDRIVER_LIBRARY'];
-    if (override != null && override.isNotEmpty) return override;
     final name = _libraryName();
     // Both the app's CWD (repo root when running from there) and the package's
     // own position inside the repo (tests run from wrappers/dart/) are probed,
