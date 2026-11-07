@@ -1,0 +1,14 @@
+[package]
+name = "sample-linux-rust-test"
+version = "0.1.0"
+edition = "2021"
+description = "Linux Rust sample: XE-01..XE-20 against the packaged slice"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "sampleLinuxRustTest"
+path = "src/main.rs"
+
+[dependencies]
+kylindriver-e2e = { path = "../e2e/rust" }
