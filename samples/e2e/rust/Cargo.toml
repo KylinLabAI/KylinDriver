@@ -1,0 +1,14 @@
+[package]
+name = "kylindriver-e2e"
+version = "0.1.0"
+edition = "2021"
+description = "Dependency-free desktop E2E runner shared by the Rust samples"
+license = "MIT"
+publish = false
+
+[lib]
+name = "kylindriver_e2e"
+path = "src/lib.rs"
+
+[dependencies]
+kylindriver-sys = { path = "../../../wrappers/rust" }

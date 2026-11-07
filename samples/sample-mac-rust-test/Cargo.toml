@@ -1,0 +1,14 @@
+[package]
+name = "sample-mac-rust-test"
+version = "0.1.0"
+edition = "2021"
+description = "macOS Rust sample: XE-01..XE-20 against the packaged slice"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "sampleMacRustTest"
+path = "src/main.rs"
+
+[dependencies]
+kylindriver-e2e = { path = "../e2e/rust" }

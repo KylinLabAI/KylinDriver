@@ -1,0 +1,2 @@
+[build]
+target-dir = "../../build/samples-rust/sample-mac-rust-test"

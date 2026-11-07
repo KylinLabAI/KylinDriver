@@ -50,6 +50,20 @@
       "case_list": "pending",
       "entry": "wrappers/kotlin/test.sh",
       "note": "JNI wrapper suite covers the client surface; the shared corpus is not yet wired in."
+    },
+    {
+      "lang": "cpp",
+      "toolchain": "cmake",
+      "case_list": "pending",
+      "entry": "wrappers/cpp/CMakeLists.txt",
+      "note": "Headerless thin wrapper (the generated header is the ABI). `samples/sample-{win,mac,linux}-cpp-test` run the full corpus and write a report that diffs clean against the ABI reference."
+    },
+    {
+      "lang": "rust",
+      "toolchain": "cargo",
+      "case_list": "pending",
+      "entry": "wrappers/rust/Cargo.toml",
+      "note": "`kylindriver-sys` is declarations only. `samples/sample-{win,mac,linux}-rust-test` run the full corpus and write a report that diffs clean against the ABI reference."
     }
   ]
 }

@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["core/local"]
+# Consumer crates: the Rust thin wrapper and the desktop samples are built
+# independently (their own target dir under `build/samples-rust`) so a kernel
+# build never depends on them.
+exclude = ["wrappers/rust", "samples"]
 
 [workspace.package]
 version = "0.1.0"
