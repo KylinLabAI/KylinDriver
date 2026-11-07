@@ -68,3 +68,63 @@ cc -O2 -fPIC -Wall -Wextra $link_flags \
 
 echo "shim:     $out/jni/$shim"
 echo "kotlin:   $out/kotlin/kylindriver.jar"
+
+# Android row (opt-in): point KYLINDRIVER_ANDROID_NDK at an NDK install, run the
+# repo build for the android-arm64 core slice first, then this script packages an
+# `.aar` whose `jni/arm64-v8a/` carries both the shim and the core. The shim is
+# loaded with `System.loadLibrary`; it then loads the core from its own
+# directory, so an app needs no paths.
+if [ -n "${KYLINDRIVER_ANDROID_NDK:-}" ]; then
+    ndk=$KYLINDRIVER_ANDROID_NDK
+    android_config=${KYLINDRIVER_ANDROID_CONFIG:-release}
+    case "$(uname -s)" in
+        Darwin) ndk_host=darwin-x86_64 ;;
+        *) ndk_host=linux-x86_64 ;;
+    esac
+    ndk_bin="$ndk/toolchains/llvm/prebuilt/$ndk_host/bin"
+    clang="$ndk_bin/aarch64-linux-android21-clang"
+    if [ ! -x "$clang" ]; then
+        echo "Android NDK clang not found at $clang - set KYLINDRIVER_ANDROID_NDK to an NDK r23+ install" >&2
+        exit 1
+    fi
+
+    # The staged slice `python3 scripts/build.py build --platform android-arm64
+    # --lang rust --allow-cross` writes; a stale config name is a loud failure
+    # rather than an `.aar` without a core.
+    core_so="$repo/build/android-arm64/$android_config/stage/core/lib/android/arm64/libkylindriver.so"
+    if [ ! -f "$core_so" ]; then
+        core_so=$(find "$repo/build/android-arm64" -name libkylindriver.so 2>/dev/null | head -n 1 || true)
+    fi
+    if [ -z "$core_so" ] || [ ! -f "$core_so" ]; then
+        echo "missing the android-arm64 core slice - run 'python3 scripts/build.py build --platform android-arm64 --lang rust --allow-cross' first" >&2
+        exit 1
+    fi
+
+    # Android always loads `libkylindriver_jni.so`, so the host suffix from the
+    # desktop row (`$shim` is `.dylib` on macOS) must not leak into the AAR.
+    android_shim=libkylindriver_jni.so
+    android_jni="$out/android/jni"
+    mkdir -p "$android_jni"
+    # The NDK sysroot supplies `jni.h`; the JDK's copy is host-specific
+    # (`include/linux` on Linux, `include/darwin` on macOS, `include/win32`
+    # on Windows) and the Android ABI needs the NDK's platform definitions.
+    "$clang" -O2 -fPIC -Wall -Wextra -shared \
+        -I"$header_dir" \
+        -o "$android_jni/$android_shim" "$here/native/kylindriver_jni.c"
+
+    # An AAR is a zip: manifest + classes.jar + `jni/`. `jar` is the JDK's own
+    # archiver, so packaging adds no tool.
+    aar_root="$out/android/aar"
+    rm -rf "$aar_root" "$out/android/kylindriver.aar"
+    mkdir -p "$aar_root/jni/arm64-v8a"
+    cat > "$aar_root/AndroidManifest.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.kylinlab.kylindriver" />
+XML
+    cp "$out/kotlin/kylindriver.jar" "$aar_root/classes.jar"
+    cp "$android_jni/$android_shim" "$aar_root/jni/arm64-v8a/$android_shim"
+    cp "$core_so" "$aar_root/jni/arm64-v8a/libkylindriver.so"
+    jar cf "$out/android/kylindriver.aar" -C "$aar_root" .
+
+    echo "android:  $out/android/kylindriver.aar"
+fi

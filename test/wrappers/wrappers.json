@@ -45,6 +45,13 @@
       "note": "cgo wrapper suite covers the client surface; the shared corpus is not yet wired in."
     },
     {
+      "lang": "java",
+      "toolchain": "gradle",
+      "case_list": "pending",
+      "entry": "samples/e2e/java/src/main/java/io/kylinlab/kylindriver/e2e/E2ERunner.java",
+      "note": "JNA binding over the C ABI. `samples/sample-{win,mac,linux}-java-test` run the full corpus and write a report that diffs clean against the ABI reference."
+    },
+    {
       "lang": "kotlin",
       "toolchain": "gradle",
       "case_list": "pending",
