@@ -291,6 +291,9 @@ PY_TESTS = PY_WRAPPER / "tests"
 FFI_PY = PY_WRAPPER / "kylindriver" / "_ffi.py"
 ICLOUD_BRIDGE_FEATURE = "icloud-bridge"
 WRAPPER_LANGS = ("dart", "swift", "kotlin", "node", "js-lite", "python", "go")
+# Phase 0 report platform grammar (`test/runners/report.py`): desktop `<os>-<arch>`
+# only; mobile/wasm lanes record their subset in later phases.
+DESKTOP_PLATFORM_RE = re.compile(r"^(windows|darwin|linux)-[a-z0-9]+$")
 
 # KylinArtifacts language token (references/lang-token-map.md): the store slot
 # carries the token, never the raw `--lang` value (node -> ts, js-lite -> wasm).
@@ -839,7 +842,7 @@ def validate_case_lists():
     if not CASE_LIST.is_file():
         fail("missing shared case list: %s" % CASE_LIST)
     data = json.loads(CASE_LIST.read_text(encoding="utf-8"))
-    if data.get("schema") != 1:
+    if data.get("schema") not in (1, 2):
         fail("%s: unsupported schema %r" % (CASE_LIST, data.get("schema")))
 
     header_codes = error_codes_from_header()
@@ -887,17 +890,63 @@ def validate_case_lists():
         if op == "delete" and not case.get("path"):
             fail("%s: delete case needs a path" % case_id)
 
+    e2e_count = validate_e2e_cases(data, seen)
     log("case lists: %d cases valid" % len(seen))
+    if e2e_count:
+        log("case lists: %d behavioural cases valid" % e2e_count)
 
 
-def python_wrapper_tests():
+E2E_CASE_IDS = ["XE-%02d" % n for n in range(1, 21)]
+
+
+def validate_e2e_cases(data, op_ids):
+    """Schema 2 adds the behavioural corpus; it is the report-diff denominator."""
+    e2e = data.get("e2e")
+    if e2e is None:
+        return 0
+    if data.get("schema") != 2:
+        fail("%s: an e2e block requires schema 2" % CASE_LIST)
+    if e2e.get("version") != 1:
+        fail("%s: unsupported e2e version %r" % (CASE_LIST, e2e.get("version")))
+
+    cases = e2e.get("cases")
+    if not isinstance(cases, list):
+        fail("%s: e2e.cases must be a list" % CASE_LIST)
+    ids = [case.get("id") for case in cases]
+    if ids != E2E_CASE_IDS:
+        fail("%s: e2e case ids must be XE-01..XE-20 in order, got %r" % (CASE_LIST, ids))
+
+    for case in cases:
+        case_id = case["id"]
+        if not isinstance(case.get("title"), str) or not case.get("title"):
+            fail("%s: needs a title" % case_id)
+        if not isinstance(case.get("steps"), str) or not case.get("steps"):
+            fail("%s: needs a steps description" % case_id)
+        if not isinstance(case.get("expect", {}), dict):
+            fail("%s: expect must be an object" % case_id)
+        for ref in case.get("refs", []):
+            if ref not in op_ids:
+                fail("%s: unknown corpus ref %r" % (case_id, ref))
+
+    local_only = e2e.get("local_only")
+    if not isinstance(local_only, list) or not all(isinstance(item, str) for item in local_only):
+        fail("%s: e2e.local_only must be a list of case ids" % CASE_LIST)
+    unknown = set(local_only) - set(ids)
+    if unknown:
+        fail("%s: e2e.local_only names unknown cases %r" % (CASE_LIST, sorted(unknown)))
+    return len(cases)
+
+
+def python_wrapper_tests(extra_env=None):
     if not PY_TESTS.is_dir():
         fail("missing Python wrapper tests: %s" % PY_TESTS)
     if sys.version_info < (3, 11):
         fail("the Python wrapper requires Python 3.11+")
+    env = {"KYLINDRIVER_CRED_STORE": "memory", "PYTHONIOENCODING": "utf-8"}
+    if extra_env:
+        env.update(extra_env)
     run([sys.executable, "-m", "unittest", "discover", "-s", str(PY_TESTS), "-v"],
-        cwd=str(REPO_ROOT),
-        env={"KYLINDRIVER_CRED_STORE": "memory", "PYTHONIOENCODING": "utf-8"})
+        cwd=str(REPO_ROOT), env=env)
 
 
 def _conformance_suite(suite_dir, label, platform_slug, config):
@@ -948,7 +997,59 @@ def e2e_suite(platform_slug, config):
         env={"KYLINDRIVER_CRED_STORE": "memory",
              "KYLINDRIVER_LIBRARY": str(lib),
              "KYLINDRIVER_CONFIG": config,
+             # The report names the lane's platform, not the host default, so a
+             # cross/arm run writes the file the report gate looks for.
+             "KYLINDRIVER_PLATFORM": platform_slug,
              "PYTHONIOENCODING": "utf-8"})
+
+
+def report_gate(platform_slug, config, paths):
+    """Phase 0 `XL-01`: validate every emitted report and diff each language vs the ABI.
+
+    `paths` are the reports this invocation should have produced, so a stale
+    file from an earlier lane or config never enters the comparison. The ABI
+    reference comes from the `rust` lane's E2E suite
+    (`test/e2e/e2e_report.py`). Wrapper suites write the same document; the frozen
+    tool in `test/runners/report.py` compares only the corpus subset each wrapper
+    actually executes, so a suite that records a skip baseline is out of scope
+    rather than compared as green.
+    """
+    if DRY_RUN or not DESKTOP_PLATFORM_RE.match(platform_slug):
+        return
+    report_mod = _report_module()
+    reference = BUILD_ROOT / "reports" / ("report-%s-abi.json" % platform_slug)
+    wrappers = sorted(path for path in paths if path != reference and path.is_file())
+    if not wrappers:
+        log("report gate: no wrapper report for %s yet" % platform_slug)
+        return
+    if not reference.is_file():
+        fail("report gate: missing the ABI reference report %s "
+             "(run `test --lang rust` first)" % reference)
+
+    documents = []
+    invalid = False
+    for path in [reference] + wrappers:
+        document = report_mod.load(path)
+        for problem in report_mod.validate(document):
+            invalid = True
+            log("  INVALID %s: %s" % (path.name, problem))
+        documents.append(document)
+    if invalid:
+        fail("report gate: invalid report document(s)")
+
+    result = report_mod.diff(documents, mode="xl01")
+    if not result["ok"]:
+        for difference in result["differences"]:
+            log("  diff %s: %s %r" % (difference["kind"], difference["subject"],
+                                      difference["values"]))
+        fail("report gate: XL-01 differences between %s" % ", ".join(result["reports"]))
+    log("report gate: %d cases agree across %s"
+        % (result["compared_cases"], ", ".join(result["reports"])))
+    baselines = [document for document in documents[1:]
+                 if all(entry["status"] == "skip" for entry in document["cases"])]
+    if baselines:
+        log("report gate: %d suite(s) recorded a skip baseline (no corpus yet): %s"
+            % (len(baselines), ", ".join(document["language"] for document in baselines)))
 
 
 # ---------------------------------------------------------------------------
@@ -1100,17 +1201,46 @@ def _js_lite_build(base, platform_slug, config):
              "KYLINDRIVER_OUT_DIR": str(out)})
 
 
-def _wrapper_test(lang, base, platform_slug, config):
-    # The wrapper test scripts read KYLINDRIVER_CONFIG so a `--config debug` run
-    # rebuilds debug, never the release default they would otherwise assume.
-    env = {"KYLINDRIVER_CRED_STORE": "memory", "PYTHONIOENCODING": "utf-8",
-           "KYLINDRIVER_CONFIG": config}
-    lib = base / "lib" / library_name(platform_slug)
-    if lib.is_file():
-        env["KYLINDRIVER_LIBRARY"] = str(lib)
+def _report_module():
+    """The frozen Phase 0 report tool, shared with `test/runners/report.py`."""
+    runners = REPO_ROOT / "test" / "runners"
+    if str(runners) not in sys.path:
+        sys.path.insert(0, str(runners))
+    import report as report_mod
+    return report_mod
+
+
+def _plain_version(version):
+    """The Cargo-style version a report names (`v0.1.0` -> `0.1.0`)."""
+    return version[1:] if version.startswith("v") else (version or "unknown")
+
+
+def _report_target(platform_slug, lang):
+    """Where a suite writes its Phase 0 report; mobile/wasm slugs are out of scope.
+
+    The report schema pins `<os>-<arch>` platforms, so `android-arm64` / `ohos-arm64`
+    / `wasm32` lanes record their subset in the later phases (`XL-03` / `XL-04`).
+    """
+    if not DESKTOP_PLATFORM_RE.match(platform_slug):
+        return None
+    return BUILD_ROOT / "reports" / ("report-%s-%s.json" % (platform_slug, lang))
+
+
+def _write_baseline(target, lang, platform_slug, version):
+    """Record a skip baseline for a suite that does not run the shared corpus yet."""
+    report_mod = _report_module()
+    plain = _plain_version(version)
+    document = report_mod.baseline(
+        lang, platform_slug, plain, plain,
+        "%s suite does not run the shared corpus yet" % lang)
+    report_mod.write(target, document)
+    log("  report [%s]: corpus baseline recorded at %s" % (lang, target))
+
+
+def _run_wrapper_suite(lang, env, base, platform_slug, config):
     root = REPO_ROOT / "wrappers" / lang
     if lang == "python":
-        python_wrapper_tests()
+        python_wrapper_tests(env)
         return
     if lang == "dart":
         # `wrappers/dart` is a Flutter package (`sdk: flutter` in pubspec.yaml),
@@ -1132,6 +1262,28 @@ def _wrapper_test(lang, base, platform_slug, config):
     if not script.is_file():
         fail("missing wrapper test script: %s" % script)
     run(["sh", str(script)], cwd=str(root), env=env)
+
+
+def _wrapper_test(lang, base, platform_slug, config, version):
+    # The wrapper test scripts read KYLINDRIVER_CONFIG so a `--config debug` run
+    # rebuilds debug, never the release default they would otherwise assume.
+    env = {"KYLINDRIVER_CRED_STORE": "memory", "PYTHONIOENCODING": "utf-8",
+           "KYLINDRIVER_CONFIG": config}
+    lib = base / "lib" / library_name(platform_slug)
+    if lib.is_file():
+        env["KYLINDRIVER_LIBRARY"] = str(lib)
+    # Phase 0 (`sdk-wrapper-e2e-plan.md` §6): every desktop suite emits the shared
+    # report so `test` can diff each language against the ABI reference.
+    target = _report_target(platform_slug, lang)
+    if target is not None:
+        plain = _plain_version(version)
+        env["KYLINDRIVER_REPORT_PATH"] = str(target)
+        env["KYLINDRIVER_PLATFORM"] = platform_slug
+        env["KYLINDRIVER_CORE_VERSION"] = plain
+        env["KYLINDRIVER_WRAPPER_VERSION"] = plain
+    _run_wrapper_suite(lang, env, base, platform_slug, config)
+    if target is not None and not target.is_file():
+        _write_baseline(target, lang, platform_slug, version)
 
 
 def _wrapper_package(lang, base, version):
@@ -1190,7 +1342,7 @@ def run_step(lang, phase, root, platform_slug, config, version="", allow_cross=F
                 _js_lite_build(base, platform_slug, config)
             return
         if phase == "test":
-            _wrapper_test(lang, base, platform_slug, config)
+            _wrapper_test(lang, base, platform_slug, config, version)
             return
         if phase == "package":
             # js-lite ships compiled wasm bindings: package must produce them
@@ -1269,6 +1421,14 @@ def cmd_test(args):
     log("test %s %s %s (%s)" % (PRODUCT, version, platform_slug, args.config))
     for lang in langs:
         run_step(lang, "test", root, platform_slug, args.config, version, args.allow_cross)
+    # Only the documents this invocation should have written are diffed, so a
+    # `--lang node` run never compares against a stale python file.
+    expected = [
+        BUILD_ROOT / "reports" / ("report-%s-%s.json" % (platform_slug, lang))
+        for lang in langs
+        if lang == "rust" or lang in WRAPPER_LANGS
+    ]
+    report_gate(platform_slug, args.config, expected)
     return 0
 
 

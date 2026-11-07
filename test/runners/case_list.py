@@ -28,7 +28,7 @@ class CaseFailure(AssertionError):
 
 def load() -> list[dict]:
     data = json.loads(CASE_LIST.read_text(encoding="utf-8"))
-    if data.get("schema") != 1:
+    if data.get("schema") not in (1, 2):
         raise AssertionError(f"{CASE_LIST}: unsupported schema {data.get('schema')!r}")
     cases = data.get("cases", [])
     if not cases:
@@ -68,8 +68,9 @@ def _run_case(case: dict, adapter) -> dict:
     try:
         if op == "put":
             payload = payload_of(case)
-            adapter.put(path, b"x" if payload is None else payload)
-            result = None
+            payload = b"x" if payload is None else payload
+            adapter.put(path, payload)
+            result = payload
         elif op == "get":
             result = adapter.get(path)
         elif op == "list":
@@ -89,14 +90,14 @@ def _run_case(case: dict, adapter) -> dict:
     if expect_error is not None:
         raise AssertionError(f"expected {expect_error}, operation succeeded")
 
-    if op == "get":
+    if op in ("put", "get"):
         digest = hashlib.sha256(result).hexdigest()
-        if "sha256" in case and digest != case["sha256"]:
+        if op == "get" and "sha256" in case and digest != case["sha256"]:
             raise AssertionError(f"sha256 {digest} != {case['sha256']}")
-        return {"id": case["id"], "op": op, "sha256": digest}
+        return {"id": case["id"], "op": op, "path": path, "sha256": digest}
     if op == "list":
         paths = list(result)
         if "expected_paths" in case and paths != case["expected_paths"]:
             raise AssertionError(f"paths {paths} != {case['expected_paths']}")
-        return {"id": case["id"], "op": op, "paths": paths}
+        return {"id": case["id"], "op": op, "path": path, "paths": paths}
     return {"id": case["id"], "op": op}

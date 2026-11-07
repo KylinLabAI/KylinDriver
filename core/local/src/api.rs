@@ -333,6 +333,101 @@ impl StorageClient {
         )))
     }
 
+    /// Find a persisted WebDAV provider with the same endpoint and username.
+    ///
+    /// The ABI has no "list configured providers" call, so a host relaunching
+    /// has to `connect` again. Minting a fresh id on every call would orphan
+    /// the records, offline queue and vault salt stored under the old id, so
+    /// an identical endpoint/username re-uses that row instead.
+    ///
+    /// The endpoint lives in the meta store keyed by provider id, not in
+    /// `root_uri`: that column is the public `store://` address and carries a
+    /// unique index, so two accounts on one server would collide.
+    fn existing_webdav(&self, endpoint: &str, username: &str) -> Result<Option<ProviderConfig>> {
+        for provider in self.meta.list_providers()? {
+            if provider.kind != "webdav"
+                || self
+                    .meta
+                    .get_meta(&Self::endpoint_key(&provider.id))?
+                    .as_deref()
+                    != Some(endpoint)
+            {
+                continue;
+            }
+            // The credential store may not survive a restart (the in-memory
+            // store used by tests does not), so a missing credential falls
+            // back to the endpoint; an unreadable one is a real error.
+            let stored_user = match provider.cred_ref.as_deref() {
+                Some(cred_ref) => {
+                    crate::cred::load_json::<WebDavCredential>(&*self.creds, cred_ref)?
+                        .map(|credential| credential.username)
+                }
+                None => None,
+            };
+            let matches = match stored_user {
+                Some(user) => user == username,
+                None => true,
+            };
+            if matches {
+                return Ok(Some(provider));
+            }
+        }
+        Ok(None)
+    }
+
+    fn endpoint_key(provider_id: &str) -> String {
+        format!("endpoint:{provider_id}")
+    }
+
+    /// Persist a WebDAV provider row and its credentials for `existing` (a
+    /// restart re-connect) or mint a new id.
+    fn save_webdav(
+        &self,
+        existing: Option<ProviderConfig>,
+        endpoint: String,
+        username: String,
+        password: String,
+        label: Option<&str>,
+    ) -> Result<String> {
+        let id = match &existing {
+            Some(provider) => provider.id.clone(),
+            None => uuid::Uuid::new_v4().to_string(),
+        };
+        let cred_ref = existing
+            .as_ref()
+            .and_then(|provider| provider.cred_ref.clone())
+            .unwrap_or_else(|| format!("kd-{id}"));
+        store_json(
+            &*self.creds,
+            &cred_ref,
+            &WebDavCredential {
+                endpoint: endpoint.clone(),
+                username,
+                password,
+            },
+        )?;
+        let mut provider = match existing {
+            Some(mut provider) => {
+                if let Some(label) = label {
+                    provider.label = label.to_string();
+                }
+                provider
+            }
+            None => ProviderConfig::new(
+                &id,
+                "webdav",
+                label.unwrap_or("WebDAV / NAS"),
+                "basic",
+                Some(cred_ref),
+            ),
+        };
+        provider.status = PROVIDER_CONNECTED.to_string();
+        provider.updated_at = now_ms();
+        self.meta.upsert_provider(&provider)?;
+        self.meta.set_meta(&Self::endpoint_key(&id), &endpoint)?;
+        Ok(id)
+    }
+
     #[cfg(not(feature = "native"))]
     fn connect_webdav_local(&self, request: &ConnectRequest) -> Result<String> {
         let endpoint = request
@@ -351,26 +446,14 @@ impl StorageClient {
             .filter(|p| !p.is_empty())
             .ok_or_else(|| KdError::invalid("WebDAV password is required"))?;
 
-        let id = uuid::Uuid::new_v4().to_string();
-        let cred_ref = format!("kd-{id}");
-        store_json(
-            &*self.creds,
-            &cred_ref,
-            &WebDavCredential {
-                endpoint,
-                username,
-                password,
-            },
+        let existing = self.existing_webdav(&endpoint, &username)?;
+        let id = self.save_webdav(
+            existing,
+            endpoint,
+            username,
+            password,
+            request.label.as_deref(),
         )?;
-        let mut provider = ProviderConfig::new(
-            &id,
-            "webdav",
-            request.label.as_deref().unwrap_or("WebDAV / NAS"),
-            "basic",
-            Some(cred_ref),
-        );
-        provider.status = PROVIDER_CONNECTED.to_string();
-        self.meta.upsert_provider(&provider)?;
         Ok(id)
     }
 
@@ -392,33 +475,25 @@ impl StorageClient {
             .filter(|p| !p.is_empty())
             .ok_or_else(|| KdError::invalid("WebDAV password is required"))?;
 
+        let existing = self.existing_webdav(&endpoint, &username)?;
         let connector = WebDavConnector::new(&endpoint, &username, &password)?;
         match connector.list("", None) {
             Ok(_) => {}
             Err(err) if err.code == crate::error::KdCode::NotFound => {}
+            // A persisted provider may reopen while the network is down: local-first
+            // reads and the durable queue keep working until the next sync. A
+            // reachable server still rejects bad credentials.
+            Err(err) if err.code == crate::error::KdCode::Network && existing.is_some() => {}
             Err(err) => return Err(err),
         }
 
-        let id = uuid::Uuid::new_v4().to_string();
-        let cred_ref = format!("kd-{id}");
-        store_json(
-            &*self.creds,
-            &cred_ref,
-            &WebDavCredential {
-                endpoint,
-                username,
-                password,
-            },
+        let id = self.save_webdav(
+            existing,
+            endpoint,
+            username,
+            password,
+            request.label.as_deref(),
         )?;
-        let mut provider = ProviderConfig::new(
-            &id,
-            "webdav",
-            request.label.as_deref().unwrap_or("WebDAV / NAS"),
-            "basic",
-            Some(cred_ref),
-        );
-        provider.status = PROVIDER_CONNECTED.to_string();
-        self.meta.upsert_provider(&provider)?;
         self.sync.register_connector(&id, Arc::new(connector));
         Ok(id)
     }

@@ -1,6 +1,6 @@
 {
-  "schema": 1,
-  "description": "Shared golden corpus for KylinDriver wrappers (TASK-407/TASK-505). Every wrapper runs these cases in order against an empty WebDAV provider and must produce the same bytes, hashes, and list ordering.",
+  "schema": 2,
+  "description": "Shared golden corpus for KylinDriver wrappers (TASK-407/TASK-505). Every wrapper runs these cases in order against an empty WebDAV provider and must produce the same bytes, hashes, and list ordering. Schema 2 adds the cross-language behavioural cases (XE-01..XE-20) from sdk-wrapper-e2e-plan.md §4.2; the op cases above are their single source of payload and expectation truth.",
   "cases": [
     {
       "id": "XLANG-PUT-1",
@@ -79,5 +79,151 @@
       "op": "delete",
       "path": "bin/blob.bin"
     }
-  ]
+  ],
+  "e2e": {
+    "version": 1,
+    "local_only": [
+      "XE-01",
+      "XE-02",
+      "XE-06",
+      "XE-07",
+      "XE-08",
+      "XE-09",
+      "XE-10",
+      "XE-11",
+      "XE-12",
+      "XE-15",
+      "XE-18",
+      "XE-19",
+      "XE-20"
+    ],
+    "cases": [
+      {
+        "id": "XE-01",
+        "title": "ABI identity and version",
+        "steps": "load the packaged library; kd_version == 0x00000100; every exported symbol resolves; each documented result code maps to a non-empty text",
+        "expect": { "abi_version": 256 }
+      },
+      {
+        "id": "XE-02",
+        "title": "Client lifecycle",
+        "steps": "kd_client_new creates the data dir; kd_client_free releases it; a null config and a null client free are typed, never fatal",
+        "expect": {}
+      },
+      {
+        "id": "XE-03",
+        "title": "Provider chooser",
+        "steps": "kd_provider_count is the compiled-in family count; every index reads kind/label/display_name/available; webdav is available",
+        "expect": {
+          "provider_count": 5,
+          "available": ["webdav"]
+        }
+      },
+      {
+        "id": "XE-04",
+        "title": "Probe reports typed availability",
+        "steps": "kd_provider_probe('webdav') succeeds; an unknown kind returns a typed code, not a crash",
+        "expect": {
+          "available": "webdav",
+          "typed_errors": ["KD_E_INVALID_ARG", "KD_E_PROVIDER_UNAVAILABLE"]
+        }
+      },
+      {
+        "id": "XE-05",
+        "title": "Connect / disconnect",
+        "steps": "connect with verified credentials succeeds; wrong credentials fail with a typed auth code and persist nothing; disconnect succeeds",
+        "expect": { "error": "KD_E_AUTH_REQUIRED" }
+      },
+      {
+        "id": "XE-06",
+        "title": "PUT/GET ASCII",
+        "steps": "put and get a small ASCII document; bytes and sha256 match",
+        "refs": ["XLANG-PUT-1", "XLANG-GET-1"]
+      },
+      {
+        "id": "XE-07",
+        "title": "PUT/GET UTF-8",
+        "steps": "put and get a UTF-8 path and payload; bytes and sha256 match",
+        "refs": ["XLANG-PUT-2", "XLANG-GET-2"]
+      },
+      {
+        "id": "XE-08",
+        "title": "PUT/GET binary",
+        "steps": "put and get binary bytes including 0x00 and 0xFF; sha256 matches",
+        "refs": ["XLANG-PUT-3"]
+      },
+      {
+        "id": "XE-09",
+        "title": "Capacity protocol",
+        "steps": "get with cap 0 returns BUFFER_TOO_SMALL plus the exact length; exact and padded buffers succeed without padding bytes; a short buffer never truncates",
+        "refs": ["XLANG-PUT-1"]
+      },
+      {
+        "id": "XE-10",
+        "title": "List ordering",
+        "steps": "list('') and list('notes') return the same ordered paths as the corpus",
+        "refs": ["XLANG-LIST-1", "XLANG-LIST-2"]
+      },
+      {
+        "id": "XE-11",
+        "title": "Delete and not-found",
+        "steps": "delete removes one object; get after delete and get of a missing path are both NOT_FOUND; list no longer contains it",
+        "refs": ["XLANG-DELETE-1", "XLANG-ERR-1"]
+      },
+      {
+        "id": "XE-12",
+        "title": "Typed invalid input",
+        "steps": "path traversal, empty path, null out-pointer and null client are typed INVALID_ARG; the client stays usable afterwards",
+        "refs": ["XLANG-ERR-2", "XLANG-ERR-3"]
+      },
+      {
+        "id": "XE-13",
+        "title": "Outage queue and flush",
+        "steps": "put during an outage queues locally; after the provider returns, sync flushes and the queue drains",
+        "expect": { "min_pending": 1 }
+      },
+      {
+        "id": "XE-14",
+        "title": "Status stream",
+        "steps": "subscribe before any event reads NOT_FOUND; a sync emits events; unsubscribe stops delivery; the last event stays readable",
+        "expect": { "event_kinds": ["idle", "syncing"] }
+      },
+      {
+        "id": "XE-15",
+        "title": "Vault seals remote bytes",
+        "steps": "enable vault, put, remote bytes are ciphertext (no plaintext), get returns exact bytes, disable clears the status",
+        "refs": ["XLANG-PUT-1", "XLANG-GET-1"]
+      },
+      {
+        "id": "XE-16",
+        "title": "Last writer wins",
+        "steps": "two clients on one remote: the newer remote marker wins when pulling, in both directions",
+        "expect": {}
+      },
+      {
+        "id": "XE-17",
+        "title": "Restart, local-first, durable queue",
+        "steps": "after a restart a synced object reads offline; an offline write survives another restart and flushes later",
+        "expect": {}
+      },
+      {
+        "id": "XE-18",
+        "title": "Handle lifecycle",
+        "steps": "disconnect; free a fresh provider handle without touching configuration; provider_free(null) is safe; the client survives",
+        "expect": {}
+      },
+      {
+        "id": "XE-19",
+        "title": "Error text",
+        "steps": "kd_error_message is non-empty for every documented code; an unknown code never crashes",
+        "expect": { "codes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] }
+      },
+      {
+        "id": "XE-20",
+        "title": "No pure-language fallback",
+        "steps": "with the native library hidden, the process exits 2 and names the library it looked for; it never reads or writes content",
+        "expect": { "exit_code": 2 }
+      }
+    ]
+  }
 }
