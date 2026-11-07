@@ -4,6 +4,15 @@ Thin `ctypes` binding over the `libkylindriver` C ABI. The package marshals
 arguments and maps `kd_result` codes to `KylinDriverError`; storage, sync,
 conflict resolution, and encryption stay in the Rust core.
 
+## Scope: headless binding
+
+Python is a **headless** binding by design. It targets servers, CLI tools and
+worker processes rather than a GUI toolkit, so it ships the data the UI layers
+need — `client.providers()` for the chooser rows and `client.on_status()` for
+the status stream — but no `pickProvider()` dialog and no `StorageStatusCard`
+widget; render those in the host app (tkinter, Qt, a web UI, …). The Dart, Swift
+and Kotlin bindings carry the ready-made widgets instead.
+
 ## Requirements
 
 - Python 3.11+
