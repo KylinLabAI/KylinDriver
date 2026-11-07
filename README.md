@@ -36,7 +36,7 @@ leaves the device, so the storage provider only ever sees ciphertext.
   `StorageStatusCard` that reports idle / syncing / error.
 - **One compute core, many hosts** — a single Rust kernel behind a stable C ABI
   (`libkylindriver` + `kylindriver.h`) with zero-compute wrappers for
-  Dart/Flutter, Swift, Kotlin, Node, Web/WASM, Python, and Go.
+  Dart/Flutter, Swift, Kotlin, Java, Node, Web/WASM, Python, and Go.
 - **Apache-2.0** — free for indie and development use.
 
 ## Repository layout
@@ -44,7 +44,7 @@ leaves the device, so the storage provider only ever sees ciphertext.
 | Path | Purpose |
 |------|---------|
 | `core/` | Single compute layer: Rust kernel (`local/`), cloud connectors (`cloud/`), platform-native bridges (`native/`) |
-| `wrappers/` | Thin per-language bindings over the C ABI (`dart`, `swift`, `kotlin`, `node`, `js-lite`, `python`, `go`) |
+| `wrappers/` | Thin per-language bindings over the C ABI (`dart`, `swift`, `kotlin`, `java`, `node`, `js-lite`, `python`, `go`, `cpp`, `rust`) |
 | `examples/` | Integration demos: `core_only_cpp` (C ABI directly), `dart_with_core`, `dart_with_wrapper` |
 | `test/` | Centralized cross-language tests (`core/`, `wrappers/`, `runners/`, `case_lists/`, `fixtures/`) |
 | `docs/` | `references.md` pointer plus `engineering` / `production` links into the centralized doc repo |
@@ -59,6 +59,7 @@ leaves the device, so the storage provider only ever sees ciphertext.
 | Build a Flutter/Dart app | `wrappers/dart` | FFI binding + chooser/status UI bindings |
 | Build a native Apple app | `wrappers/swift` | Swift Package over the dylib, including the iCloud bridge |
 | Build an Android or JVM app | `wrappers/kotlin` | JNI binding |
+| Build a desktop JVM app | `wrappers/java` | JNA binding over the dylib/DLL |
 | Build a Node.js / Electron app | `wrappers/node` | N-API binding over the dylib |
 | Build for the web | `wrappers/js-lite` | Core compiled to WASM: local-first in memory (put/get/list, queue, privacy lock); remote provider sync pending host transport |
 | Build a Python service or tool | `wrappers/python` | `ctypes` binding |
@@ -93,6 +94,7 @@ Work on only the layer you need:
 | **Dart wrapper** (`wrappers/dart`, Dart examples) | Flutter 3.47.x / Dart 3 |
 | **Swift wrapper** (`wrappers/swift`) | Swift 5.9+ and Xcode (iOS/macOS) |
 | **Kotlin wrapper** (`wrappers/kotlin`) | JDK 17+ |
+| **Java wrapper** (`wrappers/java`) | JDK 17+ and Gradle (JNA supplied by the module) |
 | **Node wrapper** (`wrappers/node`) | Node.js 20 LTS |
 | **Web wrapper** (`wrappers/js-lite`) | Node.js 20 LTS + the `wasm32-unknown-unknown` Rust target |
 | **Python wrapper** (`wrappers/python`) | Python 3.11+ |

@@ -61,7 +61,7 @@ REQUIRED_FIELDS = (
     "list_order",
 )
 CASE_STATUSES = ("pass", "fail", "skip")
-PLATFORM_RE = re.compile(r"^(windows|darwin|linux)-[a-z0-9]+$")
+PLATFORM_RE = re.compile(r"^(windows|darwin|linux|android|ios|ohos|wasm32)-[a-z0-9]+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CODE_RE = re.compile(r"^KD_[A-Z_]+$")
 

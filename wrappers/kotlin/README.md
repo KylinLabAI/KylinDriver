@@ -61,9 +61,27 @@ Two libraries are resolved at run time:
   `target/{release,debug}`, then `build/<slug>/`, then the platform loader path,
   exactly like the Python, Dart and Swift wrappers.
 
-An Android host therefore packages both `.so` files as `jniLibs` and the
-`System.loadLibrary` fallback resolves them; nothing else about this wrapper
-changes.
+An Android host therefore packages both `.so` files in its `jniLibs` source set
+(`jni/` inside an `.aar`) and the `System.loadLibrary` fallback resolves them;
+nothing else about this wrapper changes.
+
+### Android AAR
+
+`build.sh` packages the AAR too when `KYLINDRIVER_ANDROID_NDK` points at an NDK
+r23+ install:
+
+```sh
+python3 scripts/build.py build --platform android-arm64 --lang rust --allow-cross
+KYLINDRIVER_ANDROID_NDK="$ANDROID_NDK_HOME" sh wrappers/kotlin/build.sh
+```
+
+The result `build/kotlin/android/kylindriver.aar` carries `classes.jar`, a
+minimal `AndroidManifest.xml`, and
+`jni/arm64-v8a/{libkylindriver_jni.so,libkylindriver.so}`. The shim is
+compiled with the NDK's `aarch64-linux-android21-clang` (API 21+);
+`KYLINDRIVER_ANDROID_CONFIG` selects which staged core config is packaged
+(default `release`). `wrappers/kotlin/build.sh` still needs `kotlinc` for the
+`classes.jar`, so the row runs on a macOS/Linux host with the Kotlin CLI.
 
 ## Use
 
@@ -91,6 +109,11 @@ client.close()     // closes every still-open provider, then frees the client
 `close()` and `remove()` are alternatives for one provider: `remove()` after
 `close()` is refused with `KdCode.INVALID_ARG`, because the handle it would have
 deleted is already gone.
+
+`StorageClient.errorText(code)` returns the core's own wording for a `KdCode`
+value (an empty string for a code this core does not know), and
+`StorageClient.coreVersion()` returns the packed ABI version, so a host UI and
+the core log never disagree.
 
 iCloud goes through the CloudKit bridge and needs an entitled Apple build.
 There is no such bridge on a JVM host, so the row never appears in

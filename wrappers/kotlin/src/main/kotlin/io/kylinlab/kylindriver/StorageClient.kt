@@ -104,6 +104,18 @@ class StorageClient @JvmOverloads constructor(
         return KylinDriverNative.version()
     }
 
+    companion object {
+        /**
+         * `kd_error_message`: the core's static text for one `kd_result` value.
+         * A host that renders its own error UI can reuse the core's wording;
+         * an unknown code (a newer core) answers an empty string.
+         */
+        fun errorText(code: Int): String {
+            KylinDriverNative.ensureLoaded()
+            return KylinDriverNative.errorMessage(code).orEmpty()
+        }
+    }
+
     // -- provider chooser -------------------------------------------------
 
     /**

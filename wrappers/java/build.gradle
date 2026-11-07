@@ -1,0 +1,29 @@
+plugins {
+    id 'java-library'
+}
+
+group = 'io.kylinlab'
+version = '0.1.0'
+
+// Keep `build/` at the repository root as the single artifact root.
+def repoRoot = rootProject.projectDir.toPath().parent.parent.toFile()
+layout.buildDirectory = new File(repoRoot, 'build/java')
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+}
+
+dependencies {
+    api 'net.java.dev.jna:jna:5.14.0'
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 17
+}

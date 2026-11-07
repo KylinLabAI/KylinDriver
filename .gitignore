@@ -21,6 +21,10 @@ docs/production
 # Build output (single artifact root, created by scripts/build.py)
 /build/
 
+# Gradle sample projects keep their own output next to the module
+/samples/**/build/
+/samples/**/.gradle/
+
 # Pulled binary artifacts (kyart install; never committed)
 /vendor/
 

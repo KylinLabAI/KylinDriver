@@ -1,0 +1,43 @@
+plugins {
+    id 'application'
+}
+
+group = 'io.kylinlab'
+version = '0.1.0'
+
+def repoRoot = rootProject.projectDir.toPath().parent.parent.toFile()
+layout.buildDirectory = new File(repoRoot, 'build/samples-java/sample-mac-java-test')
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'net.java.dev.jna:jna:5.14.0'
+}
+
+sourceSets {
+    main {
+        java {
+            srcDirs = [
+                'src/main/java',
+                new File(repoRoot, 'samples/e2e/java/src/main/java').path,
+                new File(repoRoot, 'wrappers/java/src/main/java').path,
+            ]
+        }
+        resources {
+            srcDirs = []
+        }
+    }
+}
+
+application {
+    mainClass = 'io.kylinlab.kylindriver.e2e.Sample'
+    applicationName = 'sampleMacJavaTest'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 17
+}
