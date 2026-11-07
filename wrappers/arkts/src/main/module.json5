@@ -1,0 +1,10 @@
+{
+  "module": {
+    "name": "kylindriver",
+    "type": "har",
+    "deviceTypes": [
+      "default",
+      "tablet"
+    ]
+  }
+}

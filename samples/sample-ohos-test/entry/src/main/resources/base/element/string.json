@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "KylinDriver E2E sample module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Runs the shared KylinDriver E2E corpus"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "KylinDriver E2E"
+    }
+  ]
+}

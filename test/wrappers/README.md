@@ -27,6 +27,6 @@ python scripts/build.py test --lang rust   # builds, packages, then runs this su
 |-------|---------|
 | `lang` | directory name under `wrappers/` |
 | `toolchain` | executable that runs the binding's suite |
-| `case_list` | `in-process` (run here), `wrapper-suite` (the binding's own suite loads the corpus), `pending` |
+| `case_list` | `in-process` (run here), `wrapper-suite` (the binding's own suite loads the corpus), `sample-runner` (the lane runs the corpus from its sample app), `pending` |
 | `entry` | repo-relative path to the suite (exists) |
 | `note` | what the binding covers today |

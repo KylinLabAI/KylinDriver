@@ -1,0 +1,13 @@
+{
+  "name": "@kylinlab/kylindriver",
+  "version": "0.1.0",
+  "description": "HarmonyOS ArkTS wrapper for the KylinDriver local-first storage SDK: a typed facade over one C ABI.",
+  "license": "Apache-2.0",
+  "main": "Index.ets",
+  "types": "Index.ets",
+  // OHOS API level note (no oh-package field carries this for a HAR):
+  // the shim needs `napi_create_threadsafe_function`, so consumers must target
+  // OHOS API 12 / HarmonyOS NEXT 5.0 or newer. The host app declares this in its
+  // own `compatibleSdkVersion`; declaring it here would be ignored by ohpm.
+  "dependencies": {}
+}

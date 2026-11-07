@@ -1,0 +1,23 @@
+{
+  "apiType": "stageMode",
+  // The prebuilt native payload is shipped as-is and is NOT rebuilt by hvigor:
+  // `libs/arm64-v8a/libkylindriver_napi.so` (this module's NAPI shim) and
+  // `libs/arm64-v8a/libkylindriver.so` (the core slice). Both are produced by
+  // `python scripts/build.py package --lang arkts --platform ohos-arm64` on a
+  // host with the OHOS NDK and are packed into the `.har` unchanged.
+  "buildOption": {},
+  "buildOptionSet": [
+    {
+      "name": "release",
+      "arkOptions": {}
+    }
+  ],
+  "targets": [
+    {
+      "name": "default"
+    },
+    {
+      "name": "ohosTest"
+    }
+  ]
+}
