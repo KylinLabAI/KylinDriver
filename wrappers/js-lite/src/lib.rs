@@ -2,8 +2,9 @@
 //!
 //! This is NOT a `kd_*` C-ABI wrapper: it compiles the core itself to
 //! `wasm32-unknown-unknown` and exposes a small object API. The core runs its
-//! full local-first pipeline in process memory (put/get/list/delete, the durable
-//! queue, LWW, and the zero-knowledge privacy lock). Remote I/O is host-supplied:
+//! full local-first pipeline (put/get/list/delete, the durable queue, LWW, and the
+//! zero-knowledge privacy lock); metadata and content live in memory unless the
+//! host passes persistent stores to `withStorage()`. Remote I/O is host-supplied:
 //! `attach_transport()` registers a synchronous connector object for a WebDAV
 //! provider, so reads, writes and sync flushes reach the host's store. Without a
 //! transport every connector still resolves to the typed-unavailable seam
@@ -14,8 +15,10 @@
 //! to the other wrappers.
 
 mod host_connector;
+mod host_storage;
 
 use host_connector::HostConnector;
+use host_storage::{HostBlobAdapter, HostKvAdapter};
 use kylindriver::api::{ClientConfig, ConnectRequest, StorageClient, SyncOptions};
 use kylindriver::error::KdError;
 use kylindriver::model::StatusEvent;
@@ -89,11 +92,27 @@ pub struct KdClient {
 
 #[wasm_bindgen]
 impl KdClient {
-    /// Build a client. The web build has no filesystem, so `data_dir` is unused
-    /// and everything lives in process memory.
+    /// Build a client whose metadata and content live in process memory.
+    ///
+    /// Use `withStorage()` when the session must survive a reload.
     #[wasm_bindgen(constructor)]
     pub fn new() -> Result<KdClient, JsValue> {
         let config = ClientConfig::new("");
+        let inner = StorageClient::new(config).map_err(to_js)?;
+        Ok(KdClient { inner })
+    }
+
+    /// Build a client over host-supplied persistent backends (plan §9.2 R-02).
+    ///
+    /// Both objects must answer synchronously — see `src/host_storage.rs` for the
+    /// contracts. The host picks the persistence: an IndexedDB/localStorage-backed
+    /// metadata map and OPFS content files (via a worker's sync access handle) are
+    /// the intended pair. Without this constructor everything stays in memory.
+    #[wasm_bindgen(js_name = withStorage)]
+    pub fn with_storage(kv: JsValue, blobs: JsValue) -> Result<KdClient, JsValue> {
+        let mut config = ClientConfig::new("");
+        config.host_kv = Some(Arc::new(HostKvAdapter::new(kv)));
+        config.blob_store = Some(Arc::new(HostBlobAdapter::new(blobs)));
         let inner = StorageClient::new(config).map_err(to_js)?;
         Ok(KdClient { inner })
     }
@@ -200,16 +219,26 @@ impl KdClient {
     }
 
     /// Store bytes at `uri`. Real in the web build: the content is written to the
-    /// in-memory blob store and a durable queue item is enqueued.
+    /// content store (host-backed with `withStorage()`) and a durable queue item
+    /// is enqueued.
     pub fn put(&self, provider_id: &str, uri: &str, data: &[u8]) -> Result<(), JsValue> {
         self.inner.put(provider_id, uri, data).map_err(to_js)
     }
 
     /// Read bytes at `uri`. A prior `put` (or a cached download) is served from
-    /// the in-memory store; a not-yet-cached read goes through the attached host
+    /// the content store; a not-yet-cached read goes through the attached host
     /// transport, or surfaces the typed-unavailable boundary when none is attached.
     pub fn get(&self, provider_id: &str, uri: &str) -> Result<Vec<u8>, JsValue> {
         self.inner.get(provider_id, uri).map_err(to_js)
+    }
+
+    /// The providers already configured in the metadata store. With `withStorage()`
+    /// these survive a reload, so the app rediscovers them instead of re-connecting.
+    pub fn configured_providers(&self) -> Result<JsValue, JsValue> {
+        let providers = self.inner.meta().list_providers().map_err(to_js)?;
+        let json = serde_json::to_value(providers)
+            .map_err(|err| to_js(KdError::internal(err.to_string())))?;
+        Ok(to_js_value(json))
     }
 
     /// List the provider's records, merging the host transport's remote entries

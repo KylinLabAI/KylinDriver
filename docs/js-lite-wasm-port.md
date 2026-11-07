@@ -12,9 +12,10 @@
 ## 1. What the web build does today
 
 The web build runs the **full local-first core compiled to
-`wasm32-unknown-unknown`**, in memory:
+`wasm32-unknown-unknown`**:
 
-- put / get / list / delete over an in-memory blob store;
+- put / get / list / delete over the content store (in memory by default, or the
+  host's persistent backend via `KdClient.withStorage()`);
 - the durable local queue, last-write-wins merge, and status events;
 - the privacy lock (AES-GCM + Argon2) sealing content transparently;
 - the §4.1 provider chooser and §4.6 status-card UI bindings, byte-identical to the
@@ -60,7 +61,8 @@ native  = ["rusqlite", "reqwest"]   # both deps optional
   **nothing changes** on the host: SQLite metadata, on-disk blobs, blocking `reqwest`
   connectors, the background sync worker, and the OS keychain all stay.
 - The web build uses `--no-default-features`, which drops `rusqlite`/`reqwest` from
-  the graph and selects the in-memory host backends.
+  the graph and selects the host backends (memory unless the host supplies
+  persistent stores).
 - `cfg(target_arch = "wasm32")` remains only for the credential/keyring seam (already
   there) and the wall clock (see B0 below).
 
@@ -114,7 +116,11 @@ The native gate is unchanged and green: `python3 scripts/build.py test`.
 - **Async `fetch` transport:** the attached connector object must answer
   synchronously (a Promise cannot be awaited inside the blocking kernel); the
   contract is in `wrappers/js-lite/src/host_connector.rs`.
-- **Persistent web storage:** the current web build is in-memory. IndexedDB/OPFS
-  content + metadata backends are future `BlobStore` / `HostKv` implementations.
+- **Persistent web storage:** supplied by the host through
+  `KdClient.withStorage(kv, blobs)` — a synchronous metadata map
+  (IndexedDB/localStorage-backed) and a content store keyed by the kernel's sha256
+  ref (OPFS files via a worker's sync access handle). Both `HostKv` and `BlobStore`
+  implementations are synchronous by necessity (see `src/host_storage.rs`); a
+  plain `new KdClient()` still keeps everything in process memory.
 - **Cloud providers on web:** Google/OneDrive/HUAWEI keep returning typed-unavailable
   on wasm until both the transport (step 2) and their OAuth flow are ported.

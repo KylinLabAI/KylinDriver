@@ -29,7 +29,7 @@ use crate::meta::MetaStore;
 #[cfg(feature = "native")]
 use crate::meta::SqliteStore;
 #[cfg(not(feature = "native"))]
-use crate::meta::{HostKvStore, MemoryKv};
+use crate::meta::{HostKv, HostKvStore, MemoryKv};
 use crate::model::*;
 use crate::sync::{StatusHub, StatusSink, SyncEngine, SyncPolicy};
 use crate::vault::{new_salt, Vault};
@@ -65,6 +65,14 @@ pub struct ClientConfig {
     pub log_level: Level,
     pub cred_store: Option<Arc<dyn CredStore>>,
     pub logger: Option<Arc<dyn Logger>>,
+    /// Web build only: host-supplied synchronous metadata backend (IndexedDB,
+    /// localStorage, an OPFS-backed KV — the host chooses). `None` keeps state
+    /// in process memory.
+    #[cfg(not(feature = "native"))]
+    pub host_kv: Option<Arc<dyn crate::meta::HostKv>>,
+    /// Web build only: host-supplied content backend, addressed by content ref.
+    #[cfg(not(feature = "native"))]
+    pub blob_store: Option<Arc<dyn crate::content::BlobStore>>,
 }
 
 impl ClientConfig {
@@ -77,6 +85,10 @@ impl ClientConfig {
             log_level: Level::Info,
             cred_store: None,
             logger: None,
+            #[cfg(not(feature = "native"))]
+            host_kv: None,
+            #[cfg(not(feature = "native"))]
+            blob_store: None,
         }
     }
 }
@@ -205,18 +217,21 @@ impl StorageClient {
         }))
     }
 
-    /// Web build: no filesystem and no OS secure store, so metadata, credentials,
-    /// and content all live in process memory. The full local-first pipeline runs
-    /// for real; remote provider sync is deferred to the host transport (step 2).
-    /// A `data_dir` is not required.
+    /// Web build: no filesystem and no OS secure store. Metadata and content use
+    /// the host's backends when `config` supplies them (IndexedDB/localStorage for
+    /// metadata, OPFS for content) and process memory otherwise; credentials stay
+    /// in memory. A `data_dir` is not required.
     #[cfg(not(feature = "native"))]
     pub fn new(config: ClientConfig) -> Result<Arc<StorageClient>> {
-        let meta: Arc<dyn MetaStore> = Arc::new(HostKvStore::new(Arc::new(MemoryKv::new())));
+        let kv: Arc<dyn HostKv> = config.host_kv.unwrap_or_else(|| Arc::new(MemoryKv::new()));
+        let meta: Arc<dyn MetaStore> = Arc::new(HostKvStore::new(kv));
         let creds: Arc<dyn CredStore> = config
             .cred_store
             .unwrap_or_else(|| Arc::new(MemoryCredStore::new()));
         let logger: Arc<dyn Logger> = config.logger.unwrap_or_else(|| Arc::new(NullLogger));
-        let blobs: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+        let blobs: Arc<dyn BlobStore> = config
+            .blob_store
+            .unwrap_or_else(|| Arc::new(MemoryBlobStore::new()));
         let status = Arc::new(StatusHub::new());
         let policy = SyncPolicy {
             interval_ms: config.interval_ms,
