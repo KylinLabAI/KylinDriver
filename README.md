@@ -44,7 +44,7 @@ leaves the device, so the storage provider only ever sees ciphertext.
 
 | Path | Purpose |
 |------|---------|
-| `core/` | Single compute layer: Rust kernel (`local/`), cloud connectors (`cloud/`), platform-native bridges (`native/`) |
+| `core/` | Single compute layer: Rust kernel (`local/`, including the connectors in `local/src/connector/`), provider design notes (`cloud/`), platform-native bridges (`native/`) |
 | `wrappers/` | Thin per-language bindings over the C ABI (`dart`, `swift`, `kotlin`, `node`, `js-lite`, `python`, `go`) |
 | `examples/` | Integration demos: `core_only_cpp` (C ABI directly), `dart_with_core`, `dart_with_wrapper` |
 | `test/` | Centralized cross-language tests (`core/`, `wrappers/`, `runners/`, `case_lists/`, `fixtures/`) |
