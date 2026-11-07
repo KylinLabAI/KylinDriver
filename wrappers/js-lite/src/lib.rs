@@ -3,15 +3,19 @@
 //! This is NOT a `kd_*` C-ABI wrapper: it compiles the core itself to
 //! `wasm32-unknown-unknown` and exposes a small object API. The core runs its
 //! full local-first pipeline in process memory (put/get/list/delete, the durable
-//! queue, LWW, and the zero-knowledge privacy lock). Live provider HTTP is not
-//! wired in this build — every connector resolves to a typed-unavailable seam and
-//! reports `KD_E_PROVIDER_UNAVAILABLE` until the host transport (step 2) lands.
-//! See `docs/js-lite-wasm-port.md` for the honest capability boundary.
+//! queue, LWW, and the zero-knowledge privacy lock). Remote I/O is host-supplied:
+//! `attach_transport()` registers a synchronous connector object for a WebDAV
+//! provider, so reads, writes and sync flushes reach the host's store. Without a
+//! transport every connector still resolves to the typed-unavailable seam
+//! (`KD_E_PROVIDER_UNAVAILABLE`). See `docs/js-lite-wasm-port.md`.
 //!
 //! Structured returns are native JS objects (parsed from JSON on the seam); the
 //! `§4.1` chooser and `§4.6` status-card copy lives in `ui/` and is byte-identical
 //! to the other wrappers.
 
+mod host_connector;
+
+use host_connector::HostConnector;
 use kylindriver::api::{ClientConfig, ConnectRequest, StorageClient, SyncOptions};
 use kylindriver::error::KdError;
 use kylindriver::model::StatusEvent;
@@ -161,6 +165,40 @@ impl KdClient {
         self.connect("webdav", label, Some(endpoint.into()), Some(username.into()), Some(password.into()))
     }
 
+    /// Attach a synchronous host transport to a connected WebDAV provider.
+    ///
+    /// The kernel is blocking by design, so the transport object's methods must
+    /// answer synchronously — in a browser that means running the SDK inside a
+    /// worker (where synchronous XHR is permitted) or bridging to one. See
+    /// `src/host_connector.rs` for the object contract. Without this call the
+    /// provider keeps the typed-unavailable connector seam.
+    pub fn attach_transport(&self, provider_id: &str, transport: JsValue) -> Result<(), JsValue> {
+        let provider = self
+            .inner
+            .meta()
+            .get_provider(provider_id)
+            .map_err(to_js)?
+            .ok_or_else(|| {
+                to_js(KdError::not_found(format!(
+                    "provider {provider_id} is not configured"
+                )))
+            })?;
+        if provider.kind != "webdav" {
+            return Err(to_js(KdError::unsupported(format!(
+                "host transport is wired for webdav first; `{}` needs the OAuth transport",
+                provider.kind
+            ))));
+        }
+        let info = self
+            .inner
+            .kind_info("webdav")
+            .ok_or_else(|| to_js(KdError::internal("webdav missing from the registry")))?;
+        self.inner
+            .sync_engine()
+            .register_connector(provider_id, Arc::new(HostConnector::new(info, transport)));
+        Ok(())
+    }
+
     /// Store bytes at `uri`. Real in the web build: the content is written to the
     /// in-memory blob store and a durable queue item is enqueued.
     pub fn put(&self, provider_id: &str, uri: &str, data: &[u8]) -> Result<(), JsValue> {
@@ -168,14 +206,15 @@ impl KdClient {
     }
 
     /// Read bytes at `uri`. A prior `put` (or a cached download) is served from
-    /// the in-memory store; a not-yet-cached read surfaces the typed-unavailable
-    /// connector boundary.
+    /// the in-memory store; a not-yet-cached read goes through the attached host
+    /// transport, or surfaces the typed-unavailable boundary when none is attached.
     pub fn get(&self, provider_id: &str, uri: &str) -> Result<Vec<u8>, JsValue> {
         self.inner.get(provider_id, uri).map_err(to_js)
     }
 
-    /// List the provider's records (local view in the web build; the remote walk
-    /// needs the step-2 transport). Returns `{ items: [...], next: null }`.
+    /// List the provider's records, merging the host transport's remote entries
+    /// when one is attached (local view otherwise). Returns
+    /// `{ items: [...], next: null }`.
     pub fn list(&self, provider_id: &str, prefix: &str) -> Result<JsValue, JsValue> {
         let page = self.inner.list(provider_id, prefix).map_err(to_js)?;
         Ok(to_js_value(json!({

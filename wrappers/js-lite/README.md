@@ -14,10 +14,16 @@ durable queue, last-write-wins merge, status events, and the privacy lock
 (AES-GCM + Argon2). `connect` / `connect_webdav` persist the provider row locally and
 skip live verification, so the local pipeline is real and testable.
 
-**Remote provider I/O is not wired yet.** Every kind resolves to an
-`UnavailableConnector`, so a server read or sync flush returns the typed error
-`KD_E_PROVIDER_UNAVAILABLE` (code 4) instead of pretending to work. Step 2 adds a
-JS-`fetch`-backed `Connector` and registers it — no core change. See
+**Remote I/O is host-supplied.** Call
+`client.attach_transport(providerId, transport)` with a **synchronous** connector
+object (`list`/`read`/`write`/`delete`; see `src/host_connector.rs`). The kernel is
+blocking by design while `fetch` is asynchronous, so in a browser the SDK must run in
+a worker (where synchronous XHR is allowed) or be bridged to one. After attaching,
+remote reads, merged listings, and sync flushes reach the host's store for real.
+
+Without a transport every kind resolves to an `UnavailableConnector`, so a server
+read or sync flush returns the typed error `KD_E_PROVIDER_UNAVAILABLE` (code 4)
+instead of pretending to work. See
 [`docs/js-lite-wasm-port.md`](../../docs/js-lite-wasm-port.md).
 
 ## Build

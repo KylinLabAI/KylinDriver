@@ -24,20 +24,27 @@ The web build runs the **full local-first core compiled to
 (credentials kept in an in-memory store) and skips live verification, so the local
 pipeline is real and testable end to end.
 
-### Honest boundary: remote provider I/O is not wired on wasm yet
+### Honest boundary: remote I/O is host-supplied
 
-A sync/flush/list against a real server is **not** connected in this step. On wasm,
-every provider kind resolves to an `UnavailableConnector`, so a remote read or a
-sync pass that must reach the server returns the typed error
-`KD_E_PROVIDER_UNAVAILABLE` (code 4) rather than hanging or fabricating bytes. The
-smoke test asserts exactly this: a not-cached `get` and a `sync` flush both surface
-code 4, and the status card renders the "Problem syncing" state.
+Reaching a real server needs a transport. The kernel is blocking by design (no async
+runtime), while a browser `fetch` resolves asynchronously, so the SDK cannot call
+`fetch` itself. The host instead calls
+`KdClient.attach_transport(providerId, transport)` with a **synchronous** connector
+object — in a browser that means running the SDK in a worker, where synchronous XHR
+is permitted, or bridging to one. Once attached, a remote `get`, a merged `list`, and
+a sync flush reach the host's store for real (plan §9.1 R-01); the object contract is
+documented in [`host_connector.rs`](../wrappers/js-lite/src/host_connector.rs).
 
-This is by design, not a gap in the abstraction. The existing `Connector` trait plus
-`SyncEngine::register_connector` **is** the transport seam: step 2 adds one
-JS-`fetch`-backed `Connector` impl and registers it — no further change to the core,
-the sync engine, or the queue. Nothing else has to move, which is why landing the
-port now (local-first, typed-unavailable remote) is a safe, additive increment.
+Without a transport every provider kind still resolves to an `UnavailableConnector`,
+so a remote read, a merged list, or a sync pass that must reach the server returns
+the typed error `KD_E_PROVIDER_UNAVAILABLE` (code 4) rather than hanging or
+fabricating bytes. The smoke test asserts exactly this: a not-cached `get` and a
+`sync` flush both surface code 4, and the status card renders the "Problem syncing"
+state.
+
+The `Connector` trait plus `SyncEngine::register_connector` **is** the transport seam,
+so the host transport is an additive registration: the queue, LWW, vault, and status
+paths are unchanged.
 
 ## 2. The single gating switch
 
@@ -64,7 +71,7 @@ native  = ["rusqlite", "reqwest"]   # both deps optional
 | B0 | `std::time::SystemTime::now()` **aborts at runtime** on `wasm32-unknown-unknown` (not caught by a build-only check) | `model::now_ms()` uses `js_sys::Date::now()` under `cfg(target_arch = "wasm32")`; native path unchanged. Caught by the Node smoke test, which runs the real wasm. |
 | B1 | `getrandom` / `uuid` need a wasm RNG | Target-specific deps: `getrandom = { 0.2, features = ["js"] }` and `uuid` `js` feature (`Cargo.toml`, `[target.'cfg(target_arch = "wasm32")'.dependencies]`). |
 | B2 | Bundled SQLite is unconditional and hard-wired | `rusqlite`/`SqliteStore` gated behind `native`; `StorageClient::new` selects `HostKvStore(MemoryKv)` on wasm. The `MetaStore` abstraction is now actually wired for runtime selection. |
-| B3 | Connectors use blocking `reqwest` | `cloud`/`huawei`/`webdav` modules and imports gated behind `native` (`connector/mod.rs`); `icloud` stays (no `reqwest`) so `runtime_probe` still answers. Wasm `connector_for` returns `UnavailableConnector` per kind — the seam for the step-2 fetch connector. |
+| B3 | Connectors use blocking `reqwest` | `cloud`/`huawei`/`webdav` modules and imports gated behind `native` (`connector/mod.rs`); `icloud` stays (no `reqwest`) so `runtime_probe` still answers. Wasm `connector_for` returns `UnavailableConnector` per kind until the host registers one — that registry is the transport seam. |
 | B4 | Sync engine runs an OS-thread worker | The worker thread, `kick` channel, and `shutdown` join are `cfg(native)`. On wasm `request_sync` runs `flush_all()` **and** a `sync_pass()` inline (host-driven, no thread — matching the native worker's `handle_request`), and `start`/`kick`/`shutdown` are no-ops; a whole-pass re-entrancy flag rejects a status callback that re-enters `sync()`. |
 | B5 | Delivery model is a C-ABI lib, not `.wasm` | js-lite is its **own** `#[wasm_bindgen]` surface (`KdClient`), not a reuse of the `kd_*` header. The `kd_*` C ABI and `ffi.rs` are untouched — the oauth methods keep typed-unavailable bodies on wasm so `ffi.rs` still compiles. |
 | B6 | Blob store + file logger use `std::fs` | New `content.rs`: a `BlobStore` trait with `MemoryBlobStore` (always) + `FsBlobStore` (`native`). `sync.rs`/`api.rs` talk only through the seam. Wasm uses `NullLogger` (the existing `FileLogger` is native-selected) and does **not** require a `data_dir`. |
@@ -104,8 +111,9 @@ The native gate is unchanged and green: `python3 scripts/build.py test`.
 
 ## 6. Out of scope for this step
 
-- **Provider HTTP on wasm (step 2):** implement a `fetch`-backed `Connector` and
-  register it; the local-first core, queue, and status already work around it.
+- **Async `fetch` transport:** the attached connector object must answer
+  synchronously (a Promise cannot be awaited inside the blocking kernel); the
+  contract is in `wrappers/js-lite/src/host_connector.rs`.
 - **Persistent web storage:** the current web build is in-memory. IndexedDB/OPFS
   content + metadata backends are future `BlobStore` / `HostKv` implementations.
 - **Cloud providers on web:** Google/OneDrive/HUAWEI keep returning typed-unavailable

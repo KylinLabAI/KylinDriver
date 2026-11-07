@@ -863,8 +863,7 @@ impl StorageClient {
             })
             .collect();
 
-        #[cfg(feature = "native")]
-        if let Ok(connector) = self.sync.connector_for(provider_id) {
+        if let Some(connector) = self.sync.active_connector(provider_id) {
             // Walk every remote page; connectors return an opaque `next` cursor
             // (OneDrive `@odata.nextLink`, Google `nextPageToken`) so listings
             // with more items than a single page are not silently truncated.
