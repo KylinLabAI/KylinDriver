@@ -416,11 +416,30 @@ impl SyncEngine {
         Ok(connector)
     }
 
-    /// Web build: there is no provider transport yet (that is step 2), so every
-    /// kind resolves to a typed-unavailable connector. The local-first pipeline —
-    /// put/get/list/delete, the durable queue, LWW, and the privacy lock — still
-    /// runs for real against the in-memory backends; only remote flush reports
-    /// `KD_E_PROVIDER_UNAVAILABLE`.
+    /// The connector usable for remote work right now, or `None`.
+    ///
+    /// The web build only has connectors the host registered (it has no
+    /// transport of its own); the native build keeps its lazily-resolved
+    /// behaviour, so callers see no change there.
+    pub fn active_connector(&self, provider_id: &str) -> Option<Arc<dyn Connector>> {
+        #[cfg(not(feature = "native"))]
+        {
+            self.connectors
+                .lock()
+                .ok()
+                .and_then(|m| m.get(provider_id).cloned())
+        }
+        #[cfg(feature = "native")]
+        {
+            self.connector_for(provider_id).ok()
+        }
+    }
+
+    /// Web build: there is no built-in transport, so a kind that the host has
+    /// not registered resolves to a typed-unavailable connector. The local-first
+    /// pipeline — put/get/list/delete, the durable queue, LWW, and the privacy
+    /// lock — still runs for real against the in-memory backends; only remote
+    /// work reports `KD_E_PROVIDER_UNAVAILABLE`.
     #[cfg(not(feature = "native"))]
     pub fn connector_for(&self, provider_id: &str) -> Result<Arc<dyn Connector>> {
         let provider = self.meta.get_provider(provider_id)?.ok_or_else(|| {
@@ -436,9 +455,10 @@ impl SyncEngine {
         }
         let info = crate::connector::kind_info(&provider.kind)
             .ok_or_else(|| KdError::invalid(format!("unknown provider kind: {}", provider.kind)))?;
-        let connector: Arc<dyn Connector> = Arc::new(UnavailableConnector::new(info));
-        self.register_connector(provider_id, connector.clone());
-        Ok(connector)
+        // Deliberately NOT registered: the registry holds real transports only,
+        // so `active_connector` cannot mistake this typed-unavailable stub for a
+        // usable one (which would make `list` throw after an earlier remote call).
+        Ok(Arc::new(UnavailableConnector::new(info)))
     }
 
     #[cfg(feature = "native")]
