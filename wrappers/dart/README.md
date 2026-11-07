@@ -29,6 +29,19 @@ It is located exactly like the Python reference wrapper: the
 `KYLINDRIVER_LIBRARY` env var wins, otherwise `target/{release,debug}` and the
 `build/<slug>/` trees are searched for `libkylindriver.{dylib,so,dll}`.
 
+### Mobile loading
+
+Desktop keeps the file-search order above. The two mobile platforms resolve the
+core through the platform loader instead:
+
+| Platform | Loader | Why |
+| --- | --- | --- |
+| iOS | `DynamicLibrary.process()` | The app links the **static** `KylinDriver.xcframework` slice; iOS forbids loading downloaded code as a library, so the entry points are already in the process image. Package it with `python scripts/build.py package --platform ios-arm64`. |
+| Android | `DynamicLibrary.open('libkylindriver.so')` | `scripts/build.py` ships the `.so` for the app to place in `src/main/jniLibs/<abi>/`; the loader resolves it by bare name. |
+
+`KYLINDRIVER_LIBRARY` still wins on every platform, which is what the E2E
+samples use to point the process at a freshly built binary.
+
 ## Use
 
 ```dart

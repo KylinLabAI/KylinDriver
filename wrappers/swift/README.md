@@ -11,7 +11,7 @@ package only marshals across the ABI and renders the views.
 | File | Role |
 | --- | --- |
 | `Sources/CDriver/module.modulemap` | Imports the cbindgen header for its **types** only (no `link`). |
-| `Sources/KylinDriver/Abi.swift` | `dlsym` table for every entry point + library discovery. |
+| `Sources/KylinDriver/Abi.swift` | `dlsym` table for every entry point + library discovery (dylib on macOS, process scope on iOS). |
 | `Sources/KylinDriver/Errors.swift` | `KdCode` (§3.8), `KylinDriverError`, `StatusEvent` (§3.10). |
 | `Sources/KylinDriver/StorageClient.swift` | `StorageClient` / `Provider` facade — the Swift twin of `wrappers/python` and `wrappers/dart`. |
 | `Sources/KylinDriver/Status.swift` | Maps core status events to the card states (§4.6). |
@@ -38,6 +38,26 @@ is the same as the Dart and Python wrappers: `KYLINDRIVER_LIBRARY`, then
 `Frameworks` directory, then the platform loader path. A shipped app should set
 `Configuration.libraryPath` explicitly, because a sandboxed app cannot export an
 environment variable.
+
+### iOS: static XCFramework lane
+
+iOS has no loadable-image lane — Apple forbids downloading and `dlopen`ing code
+as a library — so the iOS app links the **static** slice instead:
+
+```sh
+python3 scripts/build.py package --platform ios-arm64   # macOS host
+# produces build/ios-arm64/release/pkg/KylinDriver.xcframework
+```
+
+The XCFramework contains the `ios-arm64` device slice plus the
+`ios-arm64-simulator` / `ios-x86_64-simulator` simulator slices, each a
+`libkylindriver.a` with the generated header. On iOS `AbiTable.loadStatic()`
+resolves every entry point from the process-wide symbol scope
+(`dlsym(RTLD_DEFAULT, …)`) because the archive is linked into the app binary;
+the required-symbol check and error reporting are the same as the macOS
+`dlopen` lane. Set `-Wl,-all_load` on the host target (the iOS sample does):
+because the symbols are only reached through `dlsym`, an archive without it is
+stripped and the wrapper fails with "missing kd_client_new".
 
 ## Use
 

@@ -5,6 +5,10 @@
 // free of linker flags (`unsafeFlags` would make it unusable as a dependency)
 // and lets a host swap the prebuilt binary without relinking. This mirrors the
 // Dart (`dart:ffi`) and Python (`ctypes`) wrappers.
+//
+// Two resolution lanes: desktop macOS `dlopen`s a dylib, while iOS has no
+// downloadable image — the app links the static XCFramework slice, so the
+// entry points are resolved from the process-wide symbol scope (`RTLD_DEFAULT`).
 
 import CDriver
 import Foundation
@@ -77,6 +81,12 @@ struct AbiTable {
         AbiTable.primaryLock.unlock()
     }
 
+    /// `RTLD_DEFAULT` — the process-wide symbol scope. On iOS the XCFramework's
+    /// static slice is linked into the app binary, so the entry points are not
+    /// in a loadable image (Apple forbids loading downloaded code as a library).
+    private static let processScope = UnsafeMutableRawPointer(bitPattern: -2)
+
+    /// Desktop lane: `dlopen` the dylib the host ships or the build produced.
     static func load(path: String) throws -> AbiTable {
         guard let handle = dlopen(path, RTLD_NOW | RTLD_LOCAL) else {
             let reason = dlerror().map { String(cString: $0) } ?? "unknown dlopen failure"
@@ -86,10 +96,25 @@ struct AbiTable {
                 operation: "dlopen"
             )
         }
-        for symbol in required where dlsym(handle, symbol) == nil {
+        return try table(lookup: { dlsym(handle, $0) },
+                         origin: "libkylindriver at \(path)")
+    }
+
+    /// iOS lane: the static XCFramework slice is already part of the process
+    /// image, so every entry point resolves from the global symbol scope.
+    static func loadStatic() throws -> AbiTable {
+        return try table(lookup: { dlsym(AbiTable.processScope, $0) },
+                         origin: "the statically linked KylinDriver XCFramework")
+    }
+
+    /// Resolve the whole table from one symbol scope. A missing symbol fails
+    /// once, with its name, instead of on first use.
+    private static func table(lookup: (String) -> UnsafeMutableRawPointer?,
+                              origin: String) throws -> AbiTable {
+        for symbol in required where lookup(symbol) == nil {
             throw KylinDriverError(
                 code: KdCode.providerUnavailable,
-                message: "libkylindriver at \(path) is missing \(symbol) — rebuild with scripts/build.py",
+                message: "\(origin) is missing \(symbol) — rebuild with scripts/build.py",
                 operation: "dlsym"
             )
         }
@@ -97,10 +122,10 @@ struct AbiTable {
         func symbol<T>(_ name: String, _ type: T.Type) -> T {
             // Every name in `required` resolved above, so the force-cast is
             // safe; a stale binary fails earlier with an actionable message.
-            unsafeBitCast(dlsym(handle, name)!, to: T.self)
+            unsafeBitCast(lookup(name)!, to: T.self)
         }
 
-        let table = AbiTable(
+        let resolved = AbiTable(
             clientNew: symbol("kd_client_new", (@convention(c) (UnsafePointer<kd_client_config>?, UnsafeMutablePointer<OpaquePointer?>?) -> Int32).self),
             clientFree: symbol("kd_client_free", (@convention(c) (OpaquePointer?) -> Void).self),
             providerCount: symbol("kd_provider_count", (@convention(c) (OpaquePointer?, UnsafeMutablePointer<UInt32>?) -> Int32).self),
@@ -126,8 +151,8 @@ struct AbiTable {
             errorMessage: symbol("kd_error_message", (@convention(c) (Int32) -> UnsafePointer<CChar>?).self),
             version: symbol("kd_version", (@convention(c) () -> UInt32).self)
         )
-        table.claimPrimary()
-        return table
+        resolved.claimPrimary()
+        return resolved
     }
 
     /// Library discovery, same rules as the Dart and Python wrappers: an
@@ -188,7 +213,12 @@ enum KdLibrary {
     /// One `dlopen` per distinct path (empty key = the shared lookup), so a host
     /// that passes an explicit library path does not disturb another one.
     static func table(libraryPath: String? = nil) throws -> AbiTable {
+        #if os(iOS)
+        // The static XCFramework slice is linked in; there is no path to open.
+        let key = "<static>"
+        #else
         let key = libraryPath ?? ""
+        #endif
         lock.lock()
         if let existing = cached[key] {
             lock.unlock()
@@ -196,7 +226,11 @@ enum KdLibrary {
         }
         lock.unlock()
 
+        #if os(iOS)
+        let result = Result { try AbiTable.loadStatic() }
+        #else
         let result = Result { try AbiTable.load(path: key.isEmpty ? AbiTable.libraryPath() : key) }
+        #endif
         lock.lock()
         cached[key] = result
         lock.unlock()

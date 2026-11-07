@@ -26,16 +26,16 @@
     {
       "lang": "dart",
       "toolchain": "flutter",
-      "case_list": "pending",
-      "entry": "wrappers/dart/test/kylindriver_test.dart",
-      "note": "Flutter binding suite covers the client/chooser surface; the shared corpus is not yet wired in."
+      "case_list": "wrapper-suite",
+      "entry": "samples/e2e/dart/lib/src/e2e_runner.dart",
+      "note": "Shared Dart corpus runner: the 11 op cases from test/case_lists/core.json plus XE-01..XE-20 over the Flutter binding. `samples/sample-{win,mac,linux,android,ios}-dart-test` run it and write a report that diffs clean against the ABI reference."
     },
     {
       "lang": "swift",
       "toolchain": "swift",
-      "case_list": "pending",
-      "entry": "wrappers/swift/Tests/KylinDriverTests/IntegrationTests.swift",
-      "note": "Swift package integration suite covers the client surface; the shared corpus is not yet wired in."
+      "case_list": "wrapper-suite",
+      "entry": "samples/e2e/swift/Sources/KylinDriverE2E/E2ERunner.swift",
+      "note": "Shared Swift corpus runner: the 11 op cases from test/case_lists/core.json plus XE-01..XE-20 over the Swift binding (macOS dylib lane and the iOS static XCFramework lane). The iOS app lives in `samples/sample-ios-test`."
     },
     {
       "lang": "go",

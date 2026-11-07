@@ -143,6 +143,16 @@ PLATFORM_SLUGS = (
 # Engine §3 "build-time vs publish-time": these slugs are used only for directories and the matrix, never in asset names
 BUILD_STAGE_ONLY = ("wasm32", "ios-sim-x64", "ios-sim-arm64")
 
+# Apple XCFramework slices: (build slug, LibraryIdentifier, SupportedPlatform,
+# SupportedPlatformVariant, SupportedArchitectures). Assembly is plain directory
+# + plist work (Apple's documented bundle layout) so it is testable off macOS and
+# does not depend on xcodebuild's availability in CI.
+XCFRAMEWORK_SLICES = (
+    ("ios-arm64", "ios-arm64", "ios", None, "arm64"),
+    ("ios-sim-arm64", "ios-arm64-simulator", "ios", "simulator", "arm64"),
+    ("ios-sim-x64", "ios-x86_64-simulator", "ios", "simulator", "x86_64"),
+)
+
 # Engine §3: host → target matrix (the SOLE authoritative matrix — "if any document
 # disagrees with the set of buildable targets given here, this table wins"). Keep the
 # three rows byte-faithful to the table:
@@ -697,7 +707,12 @@ def cargo_profile(config):
 def library_name(platform_slug):
     if platform_slug.startswith("windows"):
         return "kylindriver.dll"
-    if platform_slug.startswith(("darwin", "ios")):
+    # iOS ships a static XCFramework (the plan's §3.3 "no dynamic download" rule);
+    # the crate's `staticlib` output is the slice member. Desktop macOS keeps the
+    # loadable dylib the Swift/Dart desktop lanes resolve at run time.
+    if platform_slug.startswith("ios"):
+        return "libkylindriver.a"
+    if platform_slug.startswith("darwin"):
         return "libkylindriver.dylib"
     return "libkylindriver.so"
 
@@ -735,6 +750,80 @@ def _copy(src, dst):
 def _mkdir(path):
     if not DRY_RUN:
         Path(path).mkdir(parents=True, exist_ok=True)
+
+
+def _write_plist(path, payload):
+    """Write an XML plist (stdlib `plistlib`; no external tool)."""
+    if DRY_RUN:
+        log("  [dry-run] would write %s" % path)
+        return
+    import plistlib
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True))
+
+
+def build_xcframework(destination, slices, version):
+    """Write a static-library XCFramework bundle from explicit slice inputs.
+
+    `slices` is a sequence of dicts with `library`, `header`, `identifier`,
+    `platform`, `variant`, `arch`. The layout is Apple's documented bundle shape
+    (`<Identifier>/libkylindriver.a`, `<Identifier>/Headers/`, per-slice
+    `Info.plist`, top-level `Info.plist`), so it does not depend on `xcodebuild`
+    and can be asserted on any host from synthetic `.a` inputs.
+    """
+    destination = Path(destination)
+    rmtree(destination)
+    available = []
+    for entry in slices:
+        identifier = entry["identifier"]
+        slice_dir = destination / identifier
+        _copy(entry["library"], slice_dir / "libkylindriver.a")
+        _copy(entry["header"], slice_dir / "Headers" / "kylindriver.h")
+        _write_plist(slice_dir / "Info.plist", {
+            "CFBundleIdentifier": "io.kylinlab.kylindriver",
+            "CFBundlePackageType": "FMWK",
+            "CFBundleShortVersionString": _plain_version(version),
+            "MinimumOSVersion": "16.0",
+        })
+        library_entry = {
+            "LibraryIdentifier": identifier,
+            "LibraryPath": "libkylindriver.a",
+            "SupportedArchitectures": [entry["arch"]],
+            "SupportedPlatform": entry["platform"],
+        }
+        if entry["variant"]:
+            library_entry["SupportedPlatformVariant"] = entry["variant"]
+        available.append(library_entry)
+    _write_plist(destination / "Info.plist", {
+        "CFBundlePackageType": "XFWK",
+        "XCFrameworkFormatVersion": "1.0",
+        "AvailableLibraries": available,
+    })
+    log("  wrote XCFramework %s (%d slices)" % (destination, len(available)))
+
+
+def _ios_xcframework(base, config, version):
+    """Assemble and publish the iOS XCFramework from device + simulator slices."""
+    slices = []
+    for slug, identifier, platform_name, variant, arch in XCFRAMEWORK_SLICES:
+        root = base if slug == "ios-arm64" else BUILD_ROOT / slug / config
+        if slug != "ios-arm64":
+            _rust_build(root, slug, config)
+        library = _cargo_out_dir(root, slug, config) / "libkylindriver.a"
+        if not DRY_RUN and not library.is_file():
+            fail("expected iOS static library was not produced: %s" % library)
+        slices.append({
+            "library": library,
+            "header": HEADER,
+            "identifier": identifier,
+            "platform": platform_name,
+            "variant": variant,
+            "arch": arch,
+        })
+    bundle = base / "pkg" / "KylinDriver.xcframework"
+    build_xcframework(bundle, slices, version)
+    make_tarball(bundle, base / "pkg" /
+                 asset_name(version, "ios-arm64", ".xcframework.tar.gz"))
 
 
 def _cargo_env(base):
@@ -1162,6 +1251,10 @@ def _rust_package(base, platform_slug, config, version, allow_cross=False):
         })
         manifest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     make_tarball(stage, base / "pkg" / asset_name(version, platform_slug, ".tar.gz"))
+    if platform_slug == "ios-arm64":
+        # Plan §6 Phase 3: the iOS deliverable is the XCFramework assembled from the
+        # device arm64 slice plus both simulator slices, not a bare static library.
+        _ios_xcframework(base, config, version)
 
 
 _WRAPPER_IGNORE = {"build", "pkg", "target", "node_modules", "__pycache__",
@@ -1270,7 +1363,9 @@ def _wrapper_test(lang, base, platform_slug, config, version):
     env = {"KYLINDRIVER_CRED_STORE": "memory", "PYTHONIOENCODING": "utf-8",
            "KYLINDRIVER_CONFIG": config}
     lib = base / "lib" / library_name(platform_slug)
-    if lib.is_file():
+    # A static `.a` slice (iOS XCFramework) is not loadable by a desktop wrapper
+    # suite; only a shared library can feed `KYLINDRIVER_LIBRARY`.
+    if lib.is_file() and lib.suffix in (".dylib", ".so", ".dll"):
         env["KYLINDRIVER_LIBRARY"] = str(lib)
     # Phase 0 (`sdk-wrapper-e2e-plan.md` §6): every desktop suite emits the shared
     # report so `test` can diff each language against the ABI reference.
