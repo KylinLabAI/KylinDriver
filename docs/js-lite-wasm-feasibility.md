@@ -57,37 +57,44 @@ on PATH (`rustup target list --installed`).
 
 ## 3. Findings — what is already WASM-ready vs. blocked
 
-### 3.1 Partially prepared for wasm (credentials are wired; the metadata abstraction is not yet)
+### 3.1 Partially prepared for wasm at assessment time (both seams are wired now)
 
 - **Credentials (green — already injectable).** `core/local/src/cred.rs:58-114`
   gates the native keychain behind `#[cfg(not(target_arch = "wasm32"))]`, and
   `Cargo.toml:36-43` attaches `keyring` only per-OS. On `wasm32-unknown-unknown`
   `keyring` is not a dependency at all, so there is no keychain symbol to satisfy.
-  The host supplies credentials through `config.cred_store` (the `api.rs:141-144`
+  The host supplies credentials through `config.cred_store` (the `api.rs:228-230`
   wasm fallback returns an in-memory store) — a real runtime seam.
-- **Metadata store abstraction (design only — NOT yet usable on wasm).**
+- **Metadata store abstraction (design-only when this was written; wired by the delivered port).**
   `core/local/src/meta.rs:1` documents "SQLite on native, host-callback KV on wasm"
   and defines a `MetaStore` trait with both a SQLite backend and a
-  `HostKvStore`/`HostKv`/`MemoryKv` host-callback backend (`meta.rs:615,677`, with a
-  `meta.rs:1000` conformance test). **But it is not wired for runtime selection:**
-  `StorageClient::new` hard-codes `Arc::new(SqliteStore::open(..))` (`api.rs:128`),
-  `ClientConfig` has no metadata-injection field (`api.rs:44-52`, only
-  `cred_store`/`logger`), and although the C ABI declares `kv_get/set/del/list`
-  callbacks (`ffi.rs:54-58`) `kd_client_new` does not consume them. So a wasm build
-  would still construct the SQLite store. This abstraction is therefore *partial*
-  (unlike credentials), and adding the injection path is part of B2's cost — not a
-  free green.
+  `HostKvStore`/`HostKv`/`MemoryKv` host-callback backend (`meta.rs:724,671`, with a
+  `meta.rs:1122` conformance test). At assessment time it was **not wired for runtime
+  selection:** `StorageClient::new` hard-coded `Arc::new(SqliteStore::open(..))` (`api.rs:152-161`),
+  `ClientConfig` had no metadata-injection field (it now carries `host_kv`/`blob_store` at
+  `api.rs:71-75`; at assessment time it held only `cred_store`/`logger`), and although the
+  C ABI declares `kv_get/set/del/list` callbacks (`ffi.rs:54-58`) `kd_client_new` did not
+  consume them, so a wasm build would still have constructed the SQLite store. **The core
+  WASM port resolved this
+  (blocker B2):** with `--no-default-features` on `wasm32-unknown-unknown`,
+  `StorageClient::new` constructs `HostKvStore`, whose inner KV defaults to `MemoryKv`
+  unless the host injects persistence, and the js-lite surface exposes that as
+  `KdClient.withStorage(kv, blobs)` — see [`js-lite-wasm-port.md`](js-lite-wasm-port.md) §3 and
+  `wrappers/js-lite/src/host_storage.rs`.
 
-### 3.2 Blockers (must be fixed before any js-lite can exist)
+### 3.2 Blockers (all resolved by the delivered port; the table records the pre-port state)
+
+Every row below was fixed one-for-one when the port landed — see
+[`js-lite-wasm-port.md`](js-lite-wasm-port.md) §3 for the resolutions.
 
 | # | Blocker | Evidence | Severity | Fix class |
 |---|---------|----------|----------|-----------|
-| B1 | `getrandom` and `uuid` need a wasm randomness source | build error `…you may need to enable the "js" feature` (getrandom, first wasm failure); `uuid` v4 (`Cargo.toml:32`) requires a source via its `js`/`rng-getrandom`/`rng-rand` feature on `wasm32-unknown-unknown` | Small | config: enable `getrandom/js` **and** a `uuid` randomness feature (`js`/`rng-getrandom`), or drop `uuid::new_v4` on wasm |
-| B2 | `rusqlite` (bundled) is an unconditional dependency and its C build fails on wasm | probe: `libsqlite3-sys` build script invokes `clang --target=wasm32-unknown-unknown … -DSQLITE_THREADSAFE=1 -D_POSIX_THREAD_SAFE_FUNCTIONS …sqlite3.c` → non-zero; and the store is hard-wired (`api.rs:128`) | Large | make SQLite **optional** behind a cargo feature AND wire a runtime selector to `HostKvStore` (see 3.1); or a WASI + single-threaded in-memory SQLite build |
-| B3 | All connectors use **blocking** `reqwest` | `connector/webdav.rs:12`, `connector/cloud.rs:16`, `connector/huawei.rs:19` all `use reqwest::blocking::Client` | Large | browser has no sockets/threads — replace transport with a **host-callback HTTP backend** (fetch from JS) or a `wasm-bindgen-futures` async path; mirrors how credentials were abstracted (the metadata abstraction exists but is not yet wired — see 3.1) |
-| B4 | Sync engine runs a background OS-thread worker | `sync.rs:22,160` `thread::spawn`; `kd_client_free` joins that worker | Large | `std::thread` on `wasm32-unknown-unknown` compiles but **panics at runtime** (no OS threads in the browser), so the worker and its join cannot run — re-architect to a **host-driven pass** (JS calls `sync_pass` on a timer) rather than an internal worker thread |
+| B1 | `getrandom` and `uuid` needed a wasm randomness source | build error `…you may need to enable the "js" feature` (getrandom, first wasm failure); `uuid` v4 (`Cargo.toml:32`) requires a source via its `js`/`rng-getrandom`/`rng-rand` feature on `wasm32-unknown-unknown` | Small | config: enable `getrandom/js` **and** a `uuid` randomness feature (`js`/`rng-getrandom`), or drop `uuid::new_v4` on wasm |
+| B2 | `rusqlite` (bundled) was an unconditional dependency and its C build failed on wasm | probe: `libsqlite3-sys` build script invokes `clang --target=wasm32-unknown-unknown … -DSQLITE_THREADSAFE=1 -D_POSIX_THREAD_SAFE_FUNCTIONS …sqlite3.c` → non-zero; and the store was hard-wired (`api.rs:152-161`) | Large | make SQLite **optional** behind a cargo feature AND wire a runtime selector to `HostKvStore` (see 3.1); or a WASI + single-threaded in-memory SQLite build |
+| B3 | All connectors use **blocking** `reqwest` | `connector/webdav.rs:13`, `connector/cloud.rs:16`, `connector/huawei.rs:19` all `use reqwest::blocking::Client` | Large | browser has no sockets/threads — replace transport with a **host-callback HTTP backend** (fetch from JS) or a `wasm-bindgen-futures` async path; mirrors how credentials were abstracted (the metadata abstraction was not yet wired at assessment time — see 3.1; the port now exposes the host-transport seam via `attach_transport`, while remote provider I/O remains R-03) |
+| B4 | Sync engine runs a background OS-thread worker | `sync.rs:192` `thread::spawn`; `SyncEngine::shutdown` joins that worker (`sync.rs:965`, called by `kd_client_free`) | Large | `std::thread` on `wasm32-unknown-unknown` compiles but **panics at runtime** (no OS threads in the browser), so the worker and its join cannot run — re-architect to a **host-driven pass** (JS calls `sync_pass` on a timer) rather than an internal worker thread |
 | B5 | The delivery model is a C-ABI native lib, not `.wasm` | `Cargo.toml:10-12` `crate-type = ["rlib","cdylib","staticlib"]`; every other wrapper links `libkylindriver` over `build/include/kylindriver.h` | Medium | js-lite needs its **own** `#[wasm_bindgen]` JS surface + linear-memory marshalling; it cannot reuse the `kd_*` C header wrappers |
-| B6 | Local blob content store + file logger use `std::fs`/`data_dir` directly | `api.rs:120-126` `create_dir_all` of `kylindriver/` + `blobs/`; blob read/write via `std::fs` at `sync.rs:799-814` (and `write_blob`); `FileLogger` `logger.rs:63` `create_dir_all`+`OpenOptions`; 13 `std::fs` sites crate-wide, none wasm-gated | Large | the browser has no `std::fs` — add a **host content store** (IndexedDB/OPFS/callback, `HostKv`-shaped) and route logging through a host `Logger`; `StorageClient::new` must not require a real `data_dir` |
+| B6 | Local blob content store + file logger use `std::fs`/`data_dir` directly | `api.rs:157-159` `create_dir_all` of `kylindriver/` + `blobs/`; the blob seam is now `BlobStore` (`sync.rs:935-940`, `content.rs`); `FileLogger` `logger.rs:63` `create_dir_all`+`OpenOptions`; 13 `std::fs` sites crate-wide, none wasm-gated at assessment time | Large | the browser has no `std::fs` — add a **host content store** (IndexedDB/OPFS/callback, `HostKv`-shaped) and route logging through a host `Logger`; `StorageClient::new` must not require a real `data_dir` |
 
 B2–B4 and B6 are the dominant cost: four subsystems (storage metadata, HTTP
 transport, background sync, and the local blob content store + file logger) would
@@ -128,14 +135,15 @@ half-built browser target would ship a broken promise. Recommended sequence:
 3. Only after the port lands, add `wrappers/js-lite` + the ui_design §4.1 chooser /
    §4.6 status-card bindings on top of its JS surface.
 
-Until then `wrappers/js-lite` stays an empty placeholder (`.gitkeep`), which is the
-honest state. This repo has no per-task status column; the only in-repo marker is
-`test/e2e/cases.json` `E2E-XLANG-3 = "pending-wrapper"` (note: "js-lite (wasm)
-wrapper is TASK-405"), with `pending-wrapper` defined in the same file's legend. The
-engineering tracker lives separately in `KylinLab.OPC.Engineering` (`projects/
-KylinDriver/kylindriver-sdk-plan.md`, the §3.2 wrapper-status table); flipping
-js-lite there to "评估完成：阻塞，需先做核心 WASM 端口" is a Step 8 follow-up outside
-this diff.
+**Superseded:** `wrappers/js-lite` is no longer a placeholder — the core WASM port
+and wrapper landed (see [`js-lite-wasm-port.md`](js-lite-wasm-port.md)). The in-repo
+marker is now `test/e2e/cases.json` `E2E-XLANG-3 = "e2e-pass-partial"`: the local-first
+put/get/list surface, the typed-unavailable boundary (code 4), the sync problem card,
+vault rejection (code 8), and the byte-identical §4.1/§4.6 copy run under `node --test`;
+a remote flush stays typed-unavailable until the host attaches a transport. The
+engineering tracker lives separately in `KylinLab.OPC.Engineering`
+(`projects/KylinDriver/plan/kylindriver-sdk-plan.md` §3.2), where the js-lite row records the
+delivered wrapper plus the remaining host-transport/OAuth boundary (R-03 in §9.1).
 
 ## 6. Reproduction
 
