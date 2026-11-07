@@ -38,6 +38,13 @@
       "note": "Shared Swift corpus runner: the 11 op cases from test/case_lists/core.json plus XE-01..XE-20 over the Swift binding (macOS dylib lane and the iOS static XCFramework lane). The iOS app lives in `samples/sample-ios-test`."
     },
     {
+      "lang": "arkts",
+      "toolchain": "hvigorw",
+      "case_list": "sample-runner",
+      "entry": "wrappers/arkts/Index.ets",
+      "note": "ArkTS binding over the OHOS NAPI shim, shipped as `kylindriver-<v>-arkts-ohos-arm64.har`. `samples/sample-ohos-test` runs the 11 op cases from test/case_lists/core.json plus XE-01..XE-20 and writes a report with the same schema."
+    },
+    {
       "lang": "go",
       "toolchain": "go",
       "case_list": "pending",

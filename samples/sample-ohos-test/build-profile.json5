@@ -1,0 +1,39 @@
+{
+  "app": {
+    // Signing is intentionally empty: DevEco Studio fills it in with the
+    // "Automatically generate signature" action, and no keystore belongs in
+    // source control. `assembleHap` works unsigned for a local emulator run.
+    "signingConfigs": [],
+    "products": [
+      {
+        "name": "default",
+        // API 12 (HarmonyOS NEXT 5.0) is the floor the ArkTS wrapper documents:
+        // the NAPI shim needs `napi_create_threadsafe_function`.
+        "compatibleSdkVersion": "5.0.0(12)",
+        "runtimeOS": "HarmonyOS"
+      }
+    ],
+    "buildModeSet": [
+      {
+        "name": "debug"
+      },
+      {
+        "name": "release"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        }
+      ]
+    }
+  ]
+}

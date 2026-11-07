@@ -1,0 +1,20 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "sample-ohos-test",
+  "version": "0.1.0",
+  "description": "HarmonyOS ArkTS sample that runs the shared KylinDriver E2E corpus (11 op cases plus XE-01..XE-20) and writes the frozen report document.",
+  "license": "Apache-2.0",
+  "dependencies": {
+    // Local source dependency: `wrappers/arkts` is a source `.har` (src/**.ets
+    // plus the prebuilt libs/arm64-v8a slices). This path resolves from this
+    // file's directory: samples/sample-ohos-test -> samples -> repo root.
+    // To consume a packaged HAR instead, replace it with
+    // "file:../../build/dist/kylindriver-<version>-arkts-ohos-arm64.har".
+    "@kylinlab/kylindriver": "file:../../wrappers/arkts"
+  },
+  "devDependencies": {
+    // The on-device self-test framework (`entry/src/ohosTest`). Version pinned
+    // to the one shipped with DevEco Studio 5.0 / API 12.
+    "@ohos/hypium": "1.0.19"
+  }
+}

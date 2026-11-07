@@ -32,7 +32,7 @@ switches `--no-install` / `--no-package` / `--no-sdk`).
 
 | Parameter | Rule |
 |-----------|------|
-| `--lang` | `all` (default) or a comma-separated subset of `rust, dart, swift, kotlin, node, js-lite, python, go` |
+| `--lang` | `all` (default) or a comma-separated subset of `rust, dart, swift, kotlin, arkts, node, js-lite, python, go` |
 | `--platform` | `auto` (host-native) or a slug from the Engine §3 matrix; a non-host-native target needs `--allow-cross` |
 | `--version` | exact `v`-prefixed version; when omitted it is read from the repo's own manifest (`Cargo.toml` `[workspace.package]`) |
 | `--strict` | CI mode: a missing toolchain is fatal, and a `--version`/manifest drift is fatal (without it you get `skip [lang]` and a warning) |
@@ -56,6 +56,7 @@ Thin wrapper assets carry the store token, never the raw `--lang` value
 | `dart` | `dart` | `kylindriver-<v>-dart-any.tar.gz` |
 | `swift` | `swift` | `kylindriver-<v>-swift-any.tar.gz` |
 | `kotlin` | `kotlin` | `kylindriver-<v>-kotlin-any.tar.gz` |
+| `arkts` | `arkts` | `kylindriver-<v>-arkts-ohos-arm64.har` |
 | `python` | `python` | `kylindriver-<v>-python-any.tar.gz` |
 | `go` | `go` | `kylindriver-<v>-go-any.tar.gz` |
 | `rust` | `rust` | `kylindriver-<v>-<platform>.tar.gz` (core slice) |
@@ -64,9 +65,9 @@ Thin wrapper assets carry the store token, never the raw `--lang` value
 
 | Host | Native target | Matrix |
 |------|---------------|--------|
-| macOS | `darwin-arm64` / `darwin-x64` | `darwin-*`, `ios-*`, `android-arm64`, `linux-*`, `wasm32` |
-| Windows | `windows-x64` | `windows-*`, `android-arm64`, `linux-*`, `wasm32` |
-| Linux | `linux-x64` | `linux-*`, `android-arm64`, `wasm32` |
+| macOS | `darwin-arm64` / `darwin-x64` | `darwin-*`, `ios-*`, `android-arm64`, `ohos-arm64`, `linux-*`, `wasm32` |
+| Windows | `windows-x64` | `windows-*`, `android-arm64`, `ohos-arm64`, `linux-*`, `wasm32` |
+| Linux | `linux-x64` | `linux-*`, `android-arm64`, `ohos-arm64`, `wasm32` |
 
 Each OS runner builds its own core slice; the Rust step refuses a non-host-native
 target instead of pretending to cross-compile. `wasm32` and the simulator slugs are

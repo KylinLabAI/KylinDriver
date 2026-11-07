@@ -107,7 +107,7 @@ KYLINARTIFACTS_REPO = os.environ.get(
 KYLINARTIFACTS_VERSION = os.environ.get("KYLINARTIFACTS_VERSION", "master").strip() or "master"
 
 # ScriptContract §3.1: full set of --lang values
-LANGS = ("rust", "dart", "swift", "kotlin", "node", "js-lite", "python", "go", )
+LANGS = ("rust", "dart", "swift", "kotlin", "arkts", "node", "js-lite", "python", "go", )
 
 # Binding-coverage contract (scripts/audit_binding_coverage.py, run at authoring
 # time): the roots that hold ONE binding per language. Every detected language must
@@ -300,7 +300,7 @@ PY_WRAPPER = REPO_ROOT / "wrappers" / "python"
 PY_TESTS = PY_WRAPPER / "tests"
 FFI_PY = PY_WRAPPER / "kylindriver" / "_ffi.py"
 ICLOUD_BRIDGE_FEATURE = "icloud-bridge"
-WRAPPER_LANGS = ("dart", "swift", "kotlin", "node", "js-lite", "python", "go")
+WRAPPER_LANGS = ("dart", "swift", "kotlin", "arkts", "node", "js-lite", "python", "go")
 # Phase 0 report platform grammar (`test/runners/report.py`): desktop `<os>-<arch>`
 # only; mobile/wasm lanes record their subset in later phases.
 DESKTOP_PLATFORM_RE = re.compile(r"^(windows|darwin|linux)-[a-z0-9]+$")
@@ -314,6 +314,7 @@ LANG_TOKEN = {
     "dart": "dart",
     "swift": "swift",
     "kotlin": "kotlin",
+    "arkts": "arkts",
     "python": "python",
     "go": "go",
 }
@@ -436,6 +437,11 @@ def _requires_toolchain(lang, phase):
     """
     if lang in ("rust", "js-lite"):
         return True
+    if lang == "arkts":
+        # `test` runs the Node-level static suite present on every host; the
+        # hypium/on-device part is exercised only where hvigor exists, so the
+        # whole lane is not gated on an OHOS toolchain.
+        return phase == "test" and not shutil.which("node")
     return phase == "test"
 
 
@@ -1259,7 +1265,7 @@ def _rust_package(base, platform_slug, config, version, allow_cross=False):
 
 _WRAPPER_IGNORE = {"build", "pkg", "target", "node_modules", "__pycache__",
                    ".dart_tool", ".pytest_cache", "dist", "out", "vendor",
-                   ".gradle", ".swiftpm"}
+                   ".gradle", ".swiftpm", ".hvigor", "oh_modules"}
 
 
 def _copy_tree(src, dst, lang):
@@ -1313,8 +1319,10 @@ def _report_target(platform_slug, lang):
 
     The report schema pins `<os>-<arch>` platforms, so `android-arm64` / `ohos-arm64`
     / `wasm32` lanes record their subset in the later phases (`XL-03` / `XL-04`).
+    ArkTS is an OHOS-only lane: what runs on a desktop row is a static Node check
+    of the facade, not the shared corpus, so it writes no desktop report either.
     """
-    if not DESKTOP_PLATFORM_RE.match(platform_slug):
+    if lang == "arkts" or not DESKTOP_PLATFORM_RE.match(platform_slug):
         return None
     return BUILD_ROOT / "reports" / ("report-%s-%s.json" % (platform_slug, lang))
 
@@ -1343,6 +1351,12 @@ def _run_wrapper_suite(lang, env, base, platform_slug, config):
         return
     if lang == "swift":
         run(["swift", "test"], cwd=str(root), env=env)
+        return
+    if lang == "arkts":
+        # The host-level suite is plain Node (it static-checks the facade and the
+        # shim registration); the hypium suite runs on a device where hvigor exists.
+        run(["node", "--test", str(root / "test" / "surface.test.mjs")],
+            cwd=str(root), env=env)
         return
     if lang == "js-lite":
         # The wasm bindings live under the build root; build first, then point
@@ -1402,6 +1416,108 @@ def _wrapper_package(lang, base, version):
                  asset_name(version, "any", ".tar.gz", language=token))
 
 
+# ---------------------------------------------------------------------------
+# OHOS ArkTS: NAPI shim + `.har` container
+# ---------------------------------------------------------------------------
+
+
+def _ohos_ndk():
+    """The OHOS native SDK root, or "" when this host has none.
+
+    DevEco Studio exports `DEVECO_SDK_HOME`; CI may set `OHOS_NDK` directly to the
+    same `native/` tree. Both resolve to the directory holding `ohos.toolchain.cmake`.
+    """
+    explicit = os.environ.get("OHOS_NDK", "").strip()
+    if explicit:
+        return explicit
+    for var in ("DEVECO_SDK_HOME", "HOS_SDK_HOME"):
+        root = os.environ.get(var, "").strip()
+        if not root:
+            continue
+        candidate = Path(root) / "native"
+        if candidate.is_dir():
+            return str(candidate)
+    return ""
+
+
+def _arkts_lib_dir(base):
+    return base / "pkg" / "arkts" / "libs" / "arm64-v8a"
+
+
+def _arkts_build(base, platform_slug, config, allow_cross=False):
+    """Compile the NAPI shim for OHOS and stage both `.so` files for the `.har`.
+
+    OHOS is a mobile target: it ships exactly one package (`ohos-arm64`), and the
+    shim can only be produced by the OHOS NDK. Without that NDK the step records a
+    DEFERRED VERIFICATION note instead of failing every desktop `--lang all` run.
+    """
+    if platform_slug != "ohos-arm64":
+        # A `.har` is one OHOS package; on any other row `--lang all` must not fail
+        # merely because this host is not building OHOS.
+        log("  arkts: skipped on '%s' (the ArkTS package targets ohos-arm64)" % platform_slug)
+        return
+    src = REPO_ROOT / "wrappers" / "arkts"
+    if not src.is_dir():
+        fail("missing wrapper directory: %s" % src)
+    out = _arkts_lib_dir(base)
+    ndk = _ohos_ndk()
+    toolchain = Path(ndk) / "build" / "cmake" / "ohos.toolchain.cmake" if ndk else None
+    if not ndk or toolchain is None or not toolchain.is_file() or shutil.which("cmake") is None:
+        log("  arkts: OHOS NDK/CMake not found (set OHOS_NDK or DEVECO_SDK_HOME); "
+            "NAPI shim build is DEFERRED VERIFICATION")
+        return
+    core = base / "lib" / library_name(platform_slug)
+    if not core.is_file():
+        _rust_build(base, platform_slug, config, allow_cross)
+    build = base / "obj" / "arkts"
+    _mkdir(out)
+    # Ninja is pinned: the OHOS toolchain file is not a Visual Studio toolchain,
+    # and DevEco ships ninja, so the single-config default keeps the shim at
+    # `build/libkylindriver_napi.so` even on a Windows host.
+    run(["cmake", "-G", "Ninja", "-S", str(src / "native"), "-B", str(build),
+         "-DCMAKE_TOOLCHAIN_FILE=%s" % toolchain,
+         "-DOHOS_ARCH=arm64-v8a",
+         "-DCMAKE_BUILD_TYPE=%s" % ("Release" if config == "release" else "Debug"),
+         "-DKYLINDRIVER_LIB_DIR=%s" % out])
+    run(["cmake", "--build", str(build)])
+    shim = build / "libkylindriver_napi.so"
+    if not shim.is_file():
+        fail("the OHOS NAPI shim was not produced: %s" % shim)
+    _copy(shim, out / shim.name)
+    if core.is_file():
+        _copy(core, out / core.name)
+
+
+def _arkts_har(base, version):
+    """Assemble the `.har` container ohpm consumes (a deterministic tar.gz).
+
+    Layout:
+      oh-package.json5, src/**.ets, libs/arm64-v8a/{libkylindriver_napi.so,
+      libkylindriver.so}, README.md, LICENSE.
+    `libs/` carries the compiled slices only when `_arkts_build` ran on an OHOS
+    host; elsewhere the container is source-only, exactly like the other thin
+    wrapper packages.
+    """
+    src = REPO_ROOT / "wrappers" / "arkts"
+    if not src.is_dir():
+        fail("missing wrapper directory: %s" % src)
+    stage = base / "stage" / "arkts-har"
+    rmtree(stage)
+    _mkdir(stage)
+    _copy_tree(src, stage, "arkts")
+    staged_libs = stage / "libs" / "arm64-v8a"
+    libs = _arkts_lib_dir(base)
+    if libs.is_dir():
+        for item in sorted(libs.glob("*.so")):
+            _copy(item, staged_libs / item.name)
+    if not (staged_libs / library_name("ohos-arm64")).is_file():
+        log("  arkts: no arm64-v8a core slice in the har; build --lang arkts "
+            "--platform ohos-arm64 on an OHOS host to embed it")
+    _copy(REPO_ROOT / "LICENSE", stage / "LICENSE")
+    make_tarball(stage, base / "pkg" /
+                 asset_name(version, "ohos-arm64", ".har", language=LANG_TOKEN["arkts"]))
+
+
 def run_step(lang, phase, root, platform_slug, config, version="", allow_cross=False):
     """Dispatch one language's toolchain calls (cargo / npm / dart / swift / go / kotlinc).
 
@@ -1435,6 +1551,8 @@ def run_step(lang, phase, root, platform_slug, config, version="", allow_cross=F
         if phase == "build":
             if lang == "js-lite":
                 _js_lite_build(base, platform_slug, config)
+            if lang == "arkts":
+                _arkts_build(base, platform_slug, config, allow_cross)
             return
         if phase == "test":
             _wrapper_test(lang, base, platform_slug, config, version)
@@ -1444,6 +1562,17 @@ def run_step(lang, phase, root, platform_slug, config, version="", allow_cross=F
             # when the current build tree does not already hold them.
             if lang == "js-lite" and not (base / "pkg" / "js-lite").is_dir():
                 _js_lite_build(base, platform_slug, config)
+            if lang == "arkts":
+                # ArkTS has exactly one asset (`arkts-ohos-arm64`), so only that
+                # row produces it: a desktop `--lang all` run must not emit a
+                # source-only mobile package under a mobile asset name.
+                if platform_slug != "ohos-arm64":
+                    log("  arkts: package skipped on '%s' (the `.har` is ohos-arm64 only)"
+                        % platform_slug)
+                    return
+                _arkts_build(base, platform_slug, config, allow_cross)
+                _arkts_har(base, version)
+                return
             _wrapper_package(lang, base, version)
             return
     fail("unknown language '%s' for phase '%s' (ScriptContract §3.1)" % (lang, phase))
