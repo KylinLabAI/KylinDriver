@@ -22,13 +22,13 @@ pub trait BlobStore: Send + Sync {
 
 /// SHA-256 hex content reference, shared by both backends so a blob written on one
 /// is addressable identically on the other.
-fn content_ref_for(bytes: &[u8]) -> String {
+pub fn content_ref_for(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// In-memory store for hosts without a filesystem (the browser/WASM build). Content
-/// lives for the process lifetime only — the honest persistence the web target
-/// offers until a durable host backend (IndexedDB/OPFS) is wired.
+/// In-memory store for hosts without a filesystem. Content lives for the process
+/// lifetime only; a web host that needs persistence supplies its own `BlobStore`
+/// (e.g. OPFS) through `ClientConfig::blob_store`.
 #[derive(Default)]
 pub struct MemoryBlobStore {
     map: Mutex<HashMap<String, Vec<u8>>>,

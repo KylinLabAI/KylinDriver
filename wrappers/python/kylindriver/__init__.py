@@ -4,6 +4,11 @@ The wrapper marshals arguments and maps result codes to
 :class:`KylinDriverError`. All storage, sync, conflict, and crypto behaviour
 lives in the Rust core.
 
+This binding is **headless** on purpose: it exposes the chooser rows
+(:meth:`Client.providers`) and the status stream (:meth:`Client.on_status`) but
+ships no picker dialog or status-card widget — render those in the host
+application.
+
 Quick start::
 
     from kylindriver import Client

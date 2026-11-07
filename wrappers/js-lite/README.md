@@ -9,10 +9,16 @@ gate).
 
 ## What works today
 
-The full **local-first core, in memory**: `put` / `get` / `list` / `delete`, the
-durable queue, last-write-wins merge, status events, and the privacy lock
-(AES-GCM + Argon2). `connect` / `connect_webdav` persist the provider row locally and
-skip live verification, so the local pipeline is real and testable.
+The full **local-first core**: `put` / `get` / `list` / `delete`, the durable queue,
+last-write-wins merge, status events, and the privacy lock (AES-GCM + Argon2).
+`connect` / `connect_webdav` persist the provider row locally and skip live
+verification, so the local pipeline is real and testable.
+
+**Persistence is host-supplied.** `KdClient.withStorage(kv, blobs)` takes two
+**synchronous** store objects (contracts in `src/host_storage.rs`) — e.g. a
+IndexedDB/localStorage-backed metadata map plus OPFS content files addressed by the
+kernel's sha256 ref. Both survive a reload, so `configured_providers()` rediscovers a
+previous session. A plain `new KdClient()` keeps everything in process memory.
 
 **Remote I/O is host-supplied.** Call
 `client.attach_transport(providerId, transport)` with a **synchronous** connector
@@ -53,4 +59,5 @@ npm test
 - `ui/chooser.js`, `ui/status-card.js` — byte-identical §4.1 / §4.6 copy.
 - `build-wasm.sh` — build + wasm-bindgen; writes `pkg/package.json` (`commonjs`) so
   Node loads the generated bindings under this ESM package.
-- `test/smoke.test.mjs` — `node --test` suite.
+- `test/smoke.test.mjs`, `test/transport.test.mjs`, `test/persistence.test.mjs` —
+  `node --test` suites (local-first, host transport, host persistence).

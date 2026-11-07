@@ -9,6 +9,7 @@ use kylindriver::connector::icloud::CloudKitTransport;
 use kylindriver::connector::Connector;
 use kylindriver::error::{KdError, Result};
 use kylindriver::model::{now_ms, ChunkSession, Page, ProbeInfo, RemoteEntry};
+use md5::{Digest as _, Md5};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,6 +40,8 @@ pub struct FakeDav {
     base_url: String,
     pub state: Arc<Mutex<DavState>>,
     pub digest_only: Arc<AtomicBool>,
+    /// Advertise an algorithm this client cannot implement.
+    pub digest_unsupported: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -54,14 +57,18 @@ impl FakeDav {
         let state = Arc::new(Mutex::new(DavState::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let digest_only = Arc::new(AtomicBool::new(false));
+        let digest_unsupported = Arc::new(AtomicBool::new(false));
 
         let thread_state = state.clone();
         let thread_stop = stop.clone();
         let thread_digest = digest_only.clone();
+        let thread_unsupported = digest_unsupported.clone();
         let handle = thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match server.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Some(request)) => handle_request(request, &thread_state, &thread_digest),
+                    Ok(Some(request)) => {
+                        handle_request(request, &thread_state, &thread_digest, &thread_unsupported)
+                    }
                     Ok(None) => continue,
                     Err(_) => break,
                 }
@@ -72,6 +79,7 @@ impl FakeDav {
             base_url: format!("http://127.0.0.1:{port}/dav/"),
             state,
             digest_only,
+            digest_unsupported,
             stop,
             handle: Some(handle),
         }
@@ -140,9 +148,11 @@ fn handle_request(
     mut request: tiny_http::Request,
     state: &Arc<Mutex<DavState>>,
     digest_only: &Arc<AtomicBool>,
+    digest_unsupported: &Arc<AtomicBool>,
 ) {
     let method = request.method().as_str().to_string();
-    let path = logical_path(request.url());
+    let url = request.url().to_string();
+    let path = logical_path(&url);
 
     {
         let mut state = state.lock().unwrap();
@@ -157,16 +167,32 @@ fn handle_request(
     }
 
     if digest_only.load(Ordering::SeqCst) {
-        let mut response = Response::empty(StatusCode(401));
-        response.add_header(
-            Header::from_bytes(
-                &b"WWW-Authenticate"[..],
-                &b"Digest realm=\"test\", nonce=\"abc\", qop=\"auth\""[..],
-            )
-            .unwrap(),
-        );
-        let _ = request.respond(response);
-        return;
+        let authorization = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Authorization"))
+            .map(|h| h.value.as_str().to_string());
+        let digest = authorization
+            .as_deref()
+            .filter(|value| value.starts_with("Digest "));
+        let authorized = digest.is_some_and(|header| {
+            // The fake knows the credentials the tests use; verifying the digest
+            // here proves the client hashed the right realm/nonce/uri/method.
+            digest_valid(header, method.as_str(), &url, "u", "p")
+        });
+        if !authorized {
+            let challenge = if digest_unsupported.load(Ordering::SeqCst) {
+                "Digest realm=\"test\", nonce=\"abc\", qop=\"auth\", algorithm=MD5-sess"
+            } else {
+                "Digest realm=\"test\", nonce=\"abc\", qop=\"auth,auth-int\", algorithm=MD5, opaque=\"kylin\""
+            };
+            let mut response = Response::empty(StatusCode(401));
+            response.add_header(
+                Header::from_bytes(&b"WWW-Authenticate"[..], challenge.as_bytes()).unwrap(),
+            );
+            let _ = request.respond(response);
+            return;
+        }
     }
 
     match method.as_str() {
@@ -281,6 +307,70 @@ fn logical_path(url: &str) -> String {
     let decoded = decode_percent(raw);
     let relative = decoded.strip_prefix("/dav").unwrap_or(&decoded);
     relative.trim_matches('/').to_string()
+}
+
+/// Recompute the RFC 7616 MD5 response from a client `Authorization: Digest`
+/// header. The fake only accepts the realm/nonce it issued and the uri the
+/// request actually used, so a client that echoes arbitrary values or hashes the
+/// wrong method fails here.
+fn digest_valid(header: &str, method: &str, url: &str, username: &str, password: &str) -> bool {
+    let Some(realm) = digest_param(header, "realm") else {
+        return false;
+    };
+    if realm != "test" {
+        return false;
+    }
+    let Some(nonce) = digest_param(header, "nonce") else {
+        return false;
+    };
+    if nonce != "abc" {
+        return false;
+    }
+    let Some(uri) = digest_param(header, "uri") else {
+        return false;
+    };
+    if uri != url {
+        return false;
+    }
+    let Some(nc) = digest_param(header, "nc") else {
+        return false;
+    };
+    let Some(cnonce) = digest_param(header, "cnonce") else {
+        return false;
+    };
+    let Some(response) = digest_param(header, "response") else {
+        return false;
+    };
+    let algorithm = digest_param(header, "algorithm").unwrap_or_else(|| "MD5".to_string());
+    if !algorithm.eq_ignore_ascii_case("MD5") {
+        return false;
+    }
+    let ha1 = md5_hex(format!("{username}:{realm}:{password}").as_bytes());
+    let ha2 = md5_hex(format!("{method}:{uri}").as_bytes());
+    let expected = md5_hex(format!("{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}").as_bytes());
+    response == expected
+}
+
+fn digest_param(header: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let start = header.find(&needle)? + needle.len();
+    let rest = &header[start..];
+    if let Some(stripped) = rest.strip_prefix('"') {
+        let end = stripped.find('"')?;
+        Some(stripped[..end].to_string())
+    } else {
+        let end = rest
+            .find(|c: char| c == ',' || c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        Some(rest[..end].to_string())
+    }
+}
+
+fn md5_hex(data: &[u8]) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn parent_of(path: &str) -> &str {
