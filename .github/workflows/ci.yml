@@ -105,6 +105,44 @@ jobs:
         shell: bash
         run: python3 "$SCRIPT" test --lang "${{ matrix.langs }}" --version "$RELEASE_TAG" --strict
 
+  rg05-asan:
+    name: RG-05 handle hygiene (AddressSanitizer, linux-x64)
+    if: contains(github.event.inputs.RELEASE_TAG, '-rc')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.RELEASE_TAG }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # `-Zsanitizer` is a nightly flag; the shipped artifact is built with
+      # stable, so this lane exists only to instrument the RG-05 loop.
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - name: Linux native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: Build the core with AddressSanitizer
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: |
+          python3 scripts/build.py build --lang rust --platform linux-x64 \
+            --version "$RELEASE_TAG" --strict
+
+      - name: RG-05 — 1,000 create/connect/disconnect/free cycles
+        env:
+          KYLINDRIVER_RG05: '1'
+          KYLINDRIVER_RG05_CYCLES: '1000'
+          KYLINDRIVER_LIBRARY: build/linux-x64/release/lib/libkylindriver.so
+          LD_PRELOAD: /usr/lib/x86_64-linux-gnu/libasan.so.6
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_init_order=1
+        run: python3 test/e2e/test_handle_hygiene.py
+
   build-libs:
     name: Package core slice (${{ matrix.platform }})
     if: contains(github.event.inputs.RELEASE_TAG, '-rc')
@@ -116,20 +154,27 @@ jobs:
         # Environment policy (app-ci-workflow-creator §3.1) lists macOS ->
         # darwin-x64 + darwin-arm64 and Windows -> windows-x64. `darwin-x64` is a
         # cross row on the arm64-only macos-14 runner (hence `--allow-cross` below
-        # plus the x86_64 target step). The mobile rows the policy also names
+        # plus the x86_64 target step). The arm64 desktop rows are contract rows
+        # (plan §5.1/§7.2 item 6): `linux-arm64` cross-builds with the GNU
+        # aarch64 toolchain, `windows-arm64` uses the MSVC ARM64 tools shipped on
+        # the windows-2022 image. The mobile rows the policy also names
         # (`ios-arm64`, `android-arm64`, `ohos-arm64`) are DELIBERATELY DROPPED:
         # no hosted image here provides the Apple-ios linking, Android NDK or
-        # OHOS SDK they require, and a row that can only fail is not a gate. Add
-        # the row together with its toolchain step once those SDKs are provisioned.
+        # OHOS SDK they require, and a row that can only fail is not a gate. They
+        # run on the self-hosted Woodpecker agents (`.woodpecker/ci-*.yaml`).
         include:
           - os: ubuntu-22.04
             platform: linux-x64
+          - os: ubuntu-22.04
+            platform: linux-arm64
           - os: macos-14
             platform: darwin-arm64
           - os: macos-14
             platform: darwin-x64
           - os: windows-2022
             platform: windows-x64
+          - os: windows-2022
+            platform: windows-arm64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -146,6 +191,19 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin
+
+      - name: Add the arm64 target (arm64 contract rows)
+        if: endsWith(matrix.platform, '-arm64')
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'linux-arm64' && 'aarch64-unknown-linux-gnu' || 'aarch64-pc-windows-msvc' }}
+
+      - name: Linux arm64 cross linker
+        if: matrix.platform == 'linux-arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu pkg-config libdbus-1-dev
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
       - name: Linux native dependencies
         if: runner.os == 'Linux'

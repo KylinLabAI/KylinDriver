@@ -76,6 +76,16 @@ steps:
       - rustup target add aarch64-unknown-linux-ohos
       - python %SCRIPT% build --platform ohos-arm64 --lang rust --version "%TAG%" --allow-cross --strict
       - python %SCRIPT% package --platform ohos-arm64 --lang rust --version "%TAG%" --allow-cross --strict
+      # ── Permanent OHOS sample lane (plan §5.2) ──────────────────────────────
+      # The Rust sample cross-builds with the same SDK linker exported above, so
+      # this is a real build gate. Execution needs an hdc device; when one is
+      # attached (KD_HOS_SERIAL) the binary and slice are pushed for the run
+      # documented in samples/sample-ohos-rust-test/README.md.
+      - set "CARGO_TARGET_DIR=%TEMP%\kylindriver-samples"
+      - cargo build --release --target aarch64-unknown-linux-ohos --manifest-path samples\sample-ohos-rust-test\Cargo.toml
+      - if "%KD_HOS_SERIAL%"=="" echo OHOS device not attached - sample lane is build-only
+      - if not "%KD_HOS_SERIAL%"=="" hdc file send "%CARGO_TARGET_DIR%\aarch64-unknown-linux-ohos\release\sampleOhosRustTest" /data/local/tmp/kd/
+      - if not "%KD_HOS_SERIAL%"=="" hdc file send build\ohos-arm64\release\lib\libkylindriver.so /data/local/tmp/kd/
       # Linux (x64) is built HERE, inside WSL2 — a real Linux environment, so it is a
       # NATIVE build (no cross linker). Two agent-side facts make it work:
       #   1) the distro carries the toolchain (cargo/rustup + gcc + python3 — verified);

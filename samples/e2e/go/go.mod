@@ -1,0 +1,7 @@
+module github.com/KylinLab/KylinDriver/samples/e2e/go
+
+go 1.22
+
+require github.com/KylinLab/KylinDriver/wrappers/go v0.0.0
+
+replace github.com/KylinLab/KylinDriver/wrappers/go => ../../../wrappers/go

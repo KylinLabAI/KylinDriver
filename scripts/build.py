@@ -133,7 +133,7 @@ BUILD_ORDER = ["rust"]
 PLATFORM_SLUGS = (
     "any",
     "darwin-x64", "darwin-arm64",
-    "windows-x64",
+    "windows-x64", "windows-arm64",
     "linux-x64", "linux-arm64",
     "ios-arm64", "ios-sim-x64", "ios-sim-arm64",
     "android-arm64",
