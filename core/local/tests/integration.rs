@@ -1,7 +1,7 @@
 //! End-to-end tests through the public Rust API, the connector trait, and the C ABI.
 //!
 //! These cover the behaviours that unit tests cannot: a real HTTP WebDAV round
-//! trip, a HUAWEI Drive Kit round trip, local-first reads while offline, durable
+//! trip, a HUAWEI Drive REST round trip, local-first reads while offline, durable
 //! retry, LWW conflict resolution, vault sealing at the remote boundary, client
 //! isolation, and the two-call FFI buffer protocol.
 

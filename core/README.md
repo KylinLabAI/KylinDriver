@@ -10,7 +10,7 @@ here; language wrappers only forward calls across the C ABI.
 |------|---------|
 | `local/` | Local-first Rust kernel: `StorageClient` API, sync engine, offline queue, crypto vault, FFI adapter |
 | `cloud/` | Cloud connector sources: WebDAV (NAS + Jianguoyun), Google Drive, OneDrive, HUAWEI Drive |
-| `native/` | Platform-native bridges compiled into the platform binary: iCloud (CloudKit) on iOS/macOS, HUAWEI Drive Kit on OHOS |
+| `native/` | Platform-native bridges compiled into the platform binary: iCloud (CloudKit) on iOS/macOS only. HUAWEI Drive has no native bridge in v0.1 (REST connector only) |
 
 The Rust sources build one shared library, `libkylindriver.{so,dylib,dll}`, plus
 the generated C header `kylindriver.h`. The C ABI is the only cross-language

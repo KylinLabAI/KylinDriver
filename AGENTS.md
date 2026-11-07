@@ -141,7 +141,7 @@ All cross-cutting logic lives in `core/`. Do NOT reinvent it in a wrapper.
 
 - `core/local/` — Rust kernel crate `kylindriver`: `StorageClient` API, provider registry, sync engine, offline queue, LWW resolver, crypto vault, FFI adapter. The single source of compute.
 - `core/cloud/` — connector implementations: WebDAV (NAS + Jianguoyun), Google Drive, OneDrive, HUAWEI Drive. All implement the same provider trait.
-- `core/native/` — platform-native bridges compiled into the platform binary: iCloud (CloudKit) on iOS/macOS, HUAWEI Drive Kit on OHOS.
+- `core/native/` — platform-native bridges compiled into the platform binary: iCloud (CloudKit) on iOS/macOS only. HUAWEI Drive has no native bridge in v0.1 and uses the REST connector in `core/local/src/connector/`.
 - `wrappers/` — per-language bindings (`dart`, `swift`, `kotlin`, `node`, `js-lite`, `python`, `go`) that forward to the C ABI.
 
 ## Provider & ABI Rules
