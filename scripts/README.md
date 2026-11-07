@@ -72,6 +72,24 @@ Each OS runner builds its own core slice; the Rust step refuses a non-host-nativ
 target instead of pretending to cross-compile. `wasm32` and the simulator slugs are
 build-time-only and never appear in an asset name.
 
+### iOS XCFramework
+
+`package --platform ios-arm64` additionally produces the static Apple container
+next to the plain core-slice tarball:
+
+- the device slice (`ios-arm64`) is packaged as built, and the simulator slices
+  `ios-sim-arm64` / `ios-sim-x64` are built by the same run;
+- `libkylindriver.a` (the crate's `staticlib`) plus `Headers/kylindriver.h` are
+  written into `KylinDriver.xcframework/<LibraryIdentifier>/` with a per-slice
+  `Info.plist`, and the top-level `Info.plist` lists all three slices;
+- the bundle is staged in `build/ios-arm64/<config>/pkg/` and published as
+  `kylindriver-<v>-ios-arm64.xcframework.tar.gz` into `build/dist/`.
+
+The assembly is plain directory + plist work, so `test/core/test_xcframework.py`
+can verify the bundle from synthetic `.a` files on any host; producing the real
+slices needs a macOS host with the iOS Rust targets. The iOS app links the static
+slice — no downloaded dylib is ever loaded (see `wrappers/swift/README.md`).
+
 ## Output layout (single root)
 
 ```

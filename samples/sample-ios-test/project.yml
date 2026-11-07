@@ -1,0 +1,52 @@
+# XcodeGen spec for the iOS sample app.
+#
+# The app links the *static* XCFramework produced on a macOS host:
+#
+#   python scripts/build.py package --platform ios-arm64 --allow-cross
+#   cp -R build/ios-arm64/release/pkg/KylinDriver.xcframework samples/sample-ios-test/
+#   cd samples/sample-ios-test && xcodegen generate
+#
+# `KylinDriver.xcframework` is expected next to this file (co-located), is
+# linked only (`embed: false`) and is never a downloaded dylib: iOS has no
+# loadable-image lane, so the wrapper resolves its entry points from
+# `dlsym(RTLD_DEFAULT)` against the statically linked slice.
+name: sample-ios-test
+options:
+  bundleIdPrefix: io.kylinlab
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+packages:
+  KylinDriver:
+    path: ../../wrappers/swift
+  KylinDriverE2E:
+    path: ../e2e/swift
+targets:
+  sample-ios-test:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources/SampleIOSTestKit
+    dependencies:
+      - package: KylinDriver
+        product: KylinDriver
+      - package: KylinDriverE2E
+        product: KylinDriverE2E
+      - framework: KylinDriver.xcframework
+        embed: false
+        link: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.kylinlab.sampleiostest
+        PRODUCT_NAME: sample-ios-test
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_CFBundleDisplayName: KylinDriver E2E
+        SWIFT_VERSION: "5.9"
+        # Every `kd_*` call is made through `dlsym(RTLD_DEFAULT)`, so nothing
+        # references the static archive's members at link time. Without
+        # `-all_load` the linker drops them and the wrapper fails with
+        # "missing kd_client_new".
+        OTHER_LDFLAGS: "$(inherited) -Wl,-all_load"

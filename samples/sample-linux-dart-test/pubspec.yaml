@@ -1,0 +1,19 @@
+name: sample_linux_dart_test
+description: Linux Flutter sample that runs the shared KylinDriver E2E corpus.
+publish_to: 'none'
+version: 0.1.0
+
+environment:
+  sdk: ">=3.8.0 <4.0.0"
+  flutter: ">=3.35.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  kylindriver:
+    path: ../../wrappers/dart
+  kylindriver_e2e:
+    path: ../e2e/dart
+
+flutter:
+  uses-material-design: true

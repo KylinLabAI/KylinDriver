@@ -1,0 +1,20 @@
+name: kylindriver_e2e
+description: >-
+  Shared Dart/Flutter end-to-end corpus runner for KylinDriver: the 11 op
+  cases from test/case_lists/core.json plus XE-01..XE-20, written as the same
+  frozen report document every other wrapper emits.
+version: 0.1.0
+publish_to: 'none'
+repository: https://gitee.com/KylinLab/KylinDriver
+
+environment:
+  # The binding this package drives is a Flutter package, so resolution must run
+  # with the Flutter SDK (`flutter pub get`), even though the runner itself only
+  # imports the non-UI `package:kylindriver/src/*` libraries.
+  sdk: ">=3.8.0 <4.0.0"
+  flutter: ">=3.35.0"
+
+dependencies:
+  ffi: ^2.1.0
+  kylindriver:
+    path: ../../../wrappers/dart
