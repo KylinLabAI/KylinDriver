@@ -1,8 +1,9 @@
 //! WebDAV connector (tech_design.md §3.4).
 //!
 //! Supported: PROPFIND Depth 1 list, GET/PUT/DELETE, MKCOL parent creation,
-//! HEAD marker refresh, Basic auth over TLS, `If-Match` optimistic writes.
-//! Digest auth is not implemented in v0.1; a Digest-only server is reported as
+//! HEAD marker refresh, Basic **and Digest** auth over TLS, `If-Match`
+//! optimistic writes. Digest (RFC 7616) covers `MD5` / `SHA-256` with `qop=auth`
+//! or no `qop`; an `*-sess` algorithm or `qop=auth-int` is reported as
 //! `KD_E_UNSUPPORTED` instead of silently sending a Basic header.
 
 use crate::connector::Connector;
@@ -10,8 +11,9 @@ use crate::error::{KdCode, KdError, Result};
 use crate::model::{now_ms, Page, ProbeInfo, RemoteEntry};
 use percent_encoding::percent_decode_str;
 use reqwest::blocking::{Client, Response};
-use reqwest::header::{HeaderMap, HeaderValue, ETAG, IF_MATCH, LAST_MODIFIED};
+use reqwest::header::{AUTHORIZATION, ETAG, LAST_MODIFIED, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
+use std::sync::Mutex;
 use std::time::Duration;
 use url::Url;
 
@@ -31,6 +33,8 @@ pub struct WebDavConnector {
     base: Url,
     username: String,
     password: String,
+    /// Digest challenge cached after the first 401, with its nonce counter.
+    digest: Mutex<Option<DigestChallenge>>,
 }
 
 impl WebDavConnector {
@@ -63,6 +67,7 @@ impl WebDavConnector {
             base,
             username: username.to_string(),
             password: password.to_string(),
+            digest: Mutex::new(None),
         })
     }
 
@@ -95,10 +100,99 @@ impl WebDavConnector {
         Ok(url)
     }
 
-    fn request(&self, method: Method, url: Url) -> reqwest::blocking::RequestBuilder {
-        self.client
-            .request(method, url)
-            .basic_auth(&self.username, Some(&self.password))
+    fn build(
+        &self,
+        method: &Method,
+        url: &Url,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+        authorization: Option<&str>,
+    ) -> reqwest::blocking::RequestBuilder {
+        let mut request = self.client.request(method.clone(), url.clone());
+        match authorization {
+            Some(value) => request = request.header(AUTHORIZATION, value),
+            // No cached Digest challenge yet: try Basic, which is what most NAS
+            // boxes accept. A 401 with a Digest header upgrades the session.
+            None => request = request.basic_auth(&self.username, Some(&self.password)),
+        }
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        if let Some(bytes) = body {
+            request = request.body(bytes.to_vec());
+        }
+        request
+    }
+
+    /// Send once, and transparently retry once when a Digest-only server answers
+    /// 401: the challenge is cached, so later calls skip the Basic round trip.
+    fn send(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+    ) -> Result<Response> {
+        let authorization = self.digest_header(&method, &url);
+        let response = self
+            .build(&method, &url, body, headers, authorization.as_deref())
+            .send()?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        let Some(challenge) = parse_digest_challenge(&response) else {
+            return Ok(response);
+        };
+        if let Ok(mut guard) = self.digest.lock() {
+            *guard = Some(challenge);
+        }
+        let authorization = self.digest_header(&method, &url);
+        self.build(&method, &url, body, headers, authorization.as_deref())
+            .send()
+            .map_err(Into::into)
+    }
+
+    /// Build the `Authorization: Digest` value from the cached challenge, bumping
+    /// the nonce counter. `None` means "no Digest challenge yet".
+    fn digest_header(&self, method: &Method, url: &Url) -> Option<String> {
+        let mut guard = self.digest.lock().ok()?;
+        let challenge = guard.as_mut()?;
+        challenge.nc = challenge.nc.wrapping_add(1);
+        let uri = match url.query() {
+            Some(query) => format!("{}?{}", url.path(), query),
+            None => url.path().to_string(),
+        };
+        let cnonce = random_hex(16);
+        let nc = format!("{:08x}", challenge.nc);
+        let qop = challenge.qop.as_deref();
+        let response = digest_response(
+            challenge.algorithm,
+            &self.username,
+            &self.password,
+            &challenge.realm,
+            &challenge.nonce,
+            &nc,
+            &cnonce,
+            method.as_str(),
+            &uri,
+            qop,
+        );
+        let mut header = format!(
+            "Digest username=\"{}\", realm=\"{}\", nonce=\"{}\", uri=\"{}\", algorithm={}, response=\"{}\"",
+            quoted(&self.username),
+            quoted(&challenge.realm),
+            quoted(&challenge.nonce),
+            quoted(&uri),
+            challenge.algorithm.name(),
+            response
+        );
+        if let Some(qop) = qop {
+            header.push_str(&format!(", qop={qop}, nc={nc}, cnonce=\"{cnonce}\""));
+        }
+        if let Some(opaque) = &challenge.opaque {
+            header.push_str(&format!(", opaque=\"{}\"", quoted(opaque)));
+        }
+        Some(header)
     }
 
     /// Convert a server `<href>` into a path relative to the configured
@@ -138,15 +232,30 @@ impl WebDavConnector {
     fn map_response_error(&self, response: &Response, what: &str) -> KdError {
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            // Scan every header, like `parse_digest_challenge` does: a server may
+            // advertise `Basic` first and `Digest` second.
             let digest_only = response
                 .headers()
-                .get(reqwest::header::WWW_AUTHENTICATE)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.to_ascii_lowercase().starts_with("digest"))
+                .get_all(WWW_AUTHENTICATE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .any(|value| {
+                    value
+                        .trim()
+                        .split(|c: char| c.is_ascii_whitespace())
+                        .next()
+                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("digest"))
+                });
+            // Only blame the algorithm when the challenge could not be used at
+            // all; with a cached challenge a second 401 means bad credentials.
+            let digest_attempted = self
+                .digest
+                .lock()
+                .map(|guard| guard.is_some())
                 .unwrap_or(false);
-            if digest_only && status == StatusCode::UNAUTHORIZED {
+            if digest_only && status == StatusCode::UNAUTHORIZED && !digest_attempted {
                 return KdError::unsupported(
-                    "server requires Digest authentication; v0.1 supports Basic over TLS only",
+                    "server requires a Digest algorithm/qop this client does not implement (supported: MD5 or SHA-256 with qop=auth)",
                 );
             }
             return KdError::auth(format!("{what}: authentication required"));
@@ -175,9 +284,7 @@ impl WebDavConnector {
             }
             current.push_str(segment);
             let url = self.url_for(&current)?;
-            let response = self
-                .request(Method::from_bytes(b"MKCOL").unwrap(), url)
-                .send()?;
+            let response = self.send(Method::from_bytes(b"MKCOL").unwrap(), url, None, &[])?;
             let status = response.status();
             // 201 created, 405 already exists, 301/302 redirect, 200 some servers.
             if !(status.is_success()
@@ -192,7 +299,7 @@ impl WebDavConnector {
 
     fn head_marker(&self, path: &str) -> Result<(Option<String>, Option<i64>)> {
         let url = self.url_for(path)?;
-        let response = self.request(Method::HEAD, url).send()?;
+        let response = self.send(Method::HEAD, url, None, &[])?;
         if !response.status().is_success() {
             return Ok((None, None));
         }
@@ -211,17 +318,15 @@ impl WebDavConnector {
 
     fn listing(&self, prefix: &str) -> Result<Page> {
         let url = self.url_for(prefix)?;
-        let mut headers = HeaderMap::new();
-        headers.insert("Depth", HeaderValue::from_static("1"));
-        headers.insert(
-            reqwest::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/xml; charset=utf-8"),
-        );
-        let response = self
-            .request(Method::from_bytes(b"PROPFIND").unwrap(), url.clone())
-            .headers(headers)
-            .body(PROPFIND_BODY)
-            .send()?;
+        let response = self.send(
+            Method::from_bytes(b"PROPFIND").unwrap(),
+            url.clone(),
+            Some(PROPFIND_BODY.as_bytes()),
+            &[
+                ("Depth", "1"),
+                ("Content-Type", "application/xml; charset=utf-8"),
+            ],
+        )?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(Page::empty());
         }
@@ -263,13 +368,12 @@ impl Connector for WebDavConnector {
 
     fn probe(&self) -> Result<ProbeInfo> {
         let url = self.url_for("")?;
-        let mut headers = HeaderMap::new();
-        headers.insert("Depth", HeaderValue::from_static("0"));
-        let response = self
-            .request(Method::from_bytes(b"PROPFIND").unwrap(), url)
-            .headers(headers)
-            .body(PROPFIND_BODY)
-            .send();
+        let response = self.send(
+            Method::from_bytes(b"PROPFIND").unwrap(),
+            url,
+            Some(PROPFIND_BODY.as_bytes()),
+            &[("Depth", "0")],
+        );
         match response {
             Ok(response) => {
                 let status = response.status();
@@ -315,7 +419,7 @@ impl Connector for WebDavConnector {
 
     fn read(&self, path: &str) -> Result<Vec<u8>> {
         let url = self.url_for(path)?;
-        let response = self.request(Method::GET, url).send()?;
+        let response = self.send(Method::GET, url, None, &[])?;
         if response.status() == StatusCode::NOT_FOUND {
             return Err(KdError::not_found(format!("{path}: not found")));
         }
@@ -328,16 +432,13 @@ impl Connector for WebDavConnector {
     fn write(&self, path: &str, bytes: &[u8], expect: Option<&str>) -> Result<Option<String>> {
         self.ensure_parents(path)?;
         let url = self.url_for(path)?;
-        let mut request = self
-            .request(Method::PUT, url)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(bytes.to_vec());
+        let mut headers = vec![("Content-Type", "application/octet-stream")];
         if let Some(marker) = expect {
             if !marker.is_empty() {
-                request = request.header(IF_MATCH, marker);
+                headers.push(("If-Match", marker));
             }
         }
-        let response = request.send()?;
+        let response = self.send(Method::PUT, url, Some(bytes), &headers)?;
         let status = response.status();
         if status == StatusCode::PRECONDITION_FAILED {
             return Err(KdError::stale(format!("{path}: remote changed")));
@@ -351,13 +452,13 @@ impl Connector for WebDavConnector {
 
     fn delete(&self, path: &str, expect: Option<&str>) -> Result<()> {
         let url = self.url_for(path)?;
-        let mut request = self.request(Method::DELETE, url);
+        let mut headers = Vec::new();
         if let Some(marker) = expect {
             if !marker.is_empty() {
-                request = request.header(IF_MATCH, marker);
+                headers.push(("If-Match", marker));
             }
         }
-        let response = request.send()?;
+        let response = self.send(Method::DELETE, url, None, &headers)?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
             return Ok(());
@@ -370,6 +471,254 @@ impl Connector for WebDavConnector {
         }
         Ok(())
     }
+}
+
+/// Digest algorithm this client can compute. RFC 7616 defines `MD5` and
+/// `SHA-256`; the `*-sess` variants and `auth-int` qop are rejected up front so
+/// the caller reports `KD_E_UNSUPPORTED` instead of guessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DigestAlgorithm {
+    Md5,
+    Sha256,
+}
+
+impl DigestAlgorithm {
+    fn name(self) -> &'static str {
+        match self {
+            DigestAlgorithm::Md5 => "MD5",
+            DigestAlgorithm::Sha256 => "SHA-256",
+        }
+    }
+
+    fn parse(value: &str) -> Option<DigestAlgorithm> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "md5" => Some(DigestAlgorithm::Md5),
+            "sha-256" => Some(DigestAlgorithm::Sha256),
+            _ => None,
+        }
+    }
+}
+
+/// One server challenge, cached for the lifetime of the connector so only the
+/// first request pays the extra Basic round trip.
+#[derive(Debug, Clone)]
+struct DigestChallenge {
+    realm: String,
+    nonce: String,
+    opaque: Option<String>,
+    /// Selected qop (`auth`), or `None` for legacy RFC 2069 challenges.
+    qop: Option<String>,
+    algorithm: DigestAlgorithm,
+    /// Nonce count; starts at zero and is bumped before every Digest request.
+    nc: u32,
+}
+
+/// Pick the `Digest` challenge out of the `WWW-Authenticate` headers. Additional
+/// challenges (Basic, Bearer, ...) are ignored.
+fn parse_digest_challenge(response: &Response) -> Option<DigestChallenge> {
+    for value in response.headers().get_all(WWW_AUTHENTICATE).iter() {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        let mut parts = text.trim().splitn(2, |c: char| c.is_ascii_whitespace());
+        let Some(scheme) = parts.next() else {
+            continue;
+        };
+        if !scheme.eq_ignore_ascii_case("digest") {
+            continue;
+        }
+        if let Some(challenge) =
+            challenge_from_params(parse_auth_params(parts.next().unwrap_or("")))
+        {
+            return Some(challenge);
+        }
+    }
+    None
+}
+
+fn challenge_from_params(params: Vec<(String, String)>) -> Option<DigestChallenge> {
+    let mut realm = None;
+    let mut nonce = None;
+    let mut opaque = None;
+    let mut algorithm = DigestAlgorithm::Md5;
+    let mut qop = None;
+    for (key, value) in params {
+        match key.as_str() {
+            "realm" => realm = Some(value),
+            "nonce" => nonce = Some(value),
+            "opaque" => opaque = Some(value),
+            "algorithm" => algorithm = DigestAlgorithm::parse(&value)?,
+            "qop" => {
+                // Only `auth` is implementable; `auth-int` needs a body hash and
+                // `auth-conf` needs channel binding, so any other token means the
+                // challenge cannot be answered.
+                if value
+                    .split(',')
+                    .map(str::trim)
+                    .any(|token| token.eq_ignore_ascii_case("auth"))
+                {
+                    qop = Some("auth".to_string());
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let realm = realm?;
+    let nonce = nonce?;
+    // Header values are interpolated into a quoted-string below; refuse control
+    // characters so a hostile server cannot smuggle CR/LF into the header.
+    if contains_control(&realm)
+        || contains_control(&nonce)
+        || opaque.as_deref().is_some_and(contains_control)
+    {
+        return None;
+    }
+    Some(DigestChallenge {
+        realm,
+        nonce,
+        opaque,
+        qop,
+        algorithm,
+        nc: 0,
+    })
+}
+
+fn contains_control(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+/// Split an auth-param list (`realm="a", nonce="b", qop=auth`) into key/value
+/// pairs. Quoted values may contain commas, which is why a plain `split(',')`
+/// is not enough.
+fn parse_auth_params(input: &str) -> Vec<(String, String)> {
+    let bytes = input.as_bytes();
+    let mut params = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len()
+            && bytes[i] != b'='
+            && bytes[i] != b','
+            && !bytes[i].is_ascii_whitespace()
+        {
+            i += 1;
+        }
+        let key = input[key_start..i].trim().to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            let raw = input[start..i].replace("\\\"", "\"").replace("\\\\", "\\");
+            if i < bytes.len() {
+                i += 1;
+            }
+            raw
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            input[start..i].to_string()
+        };
+        if !key.is_empty() {
+            params.push((key, value));
+        }
+        while i < bytes.len() && bytes[i] != b',' {
+            i += 1;
+        }
+    }
+    params
+}
+
+/// RFC 7616 §3.4 response digest over `HA1`, `HA2` and the qop material.
+#[allow(clippy::too_many_arguments)]
+fn digest_response(
+    algorithm: DigestAlgorithm,
+    username: &str,
+    password: &str,
+    realm: &str,
+    nonce: &str,
+    nc: &str,
+    cnonce: &str,
+    method: &str,
+    uri: &str,
+    qop: Option<&str>,
+) -> String {
+    let ha1 = hex_encode(&hash_bytes(
+        algorithm,
+        format!("{username}:{realm}:{password}").as_bytes(),
+    ));
+    let ha2 = hex_encode(&hash_bytes(algorithm, format!("{method}:{uri}").as_bytes()));
+    let material = match qop {
+        Some(qop) => format!("{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}"),
+        None => format!("{ha1}:{nonce}:{ha2}"),
+    };
+    hex_encode(&hash_bytes(algorithm, material.as_bytes()))
+}
+
+fn hash_bytes(algorithm: DigestAlgorithm, data: &[u8]) -> Vec<u8> {
+    match algorithm {
+        DigestAlgorithm::Md5 => {
+            use md5::{Digest, Md5};
+            let mut hasher = Md5::new();
+            hasher.update(data);
+            hasher.finalize().to_vec()
+        }
+        DigestAlgorithm::Sha256 => {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(data);
+            hasher.finalize().to_vec()
+        }
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Client nonce: fresh random bytes per request, hex encoded.
+fn random_hex(len: usize) -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    let bytes: Vec<u8> = (0..len).map(|_| rng.gen::<u8>()).collect();
+    hex_encode(&bytes)
+}
+
+/// Escape a value for the quoted-string slot of a Digest header.
+fn quoted(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn parse_http_date_ms(value: &str) -> Option<i64> {
@@ -646,5 +995,108 @@ mod tests {
         assert!(WebDavConnector::new("https://nas.example.com/dav/", "u", "p").is_ok());
         assert!(WebDavConnector::new("http://127.0.0.1:8080/dav/", "u", "p").is_ok());
         assert!(WebDavConnector::new("http://localhost:8080/dav/", "u", "p").is_ok());
+    }
+
+    #[test]
+    fn digest_matches_rfc_2617_md5_vector() {
+        let response = digest_response(
+            DigestAlgorithm::Md5,
+            "Mufasa",
+            "Circle Of Life",
+            "testrealm@host.com",
+            "dcd98b7102dd2f0e8b11d0f600bfb0c093",
+            "00000001",
+            "0a4f113b",
+            "GET",
+            "/dir/index.html",
+            Some("auth"),
+        );
+        assert_eq!(response, "6629fae49393a05397450978507c4ef1");
+    }
+
+    #[test]
+    fn digest_matches_rfc_7616_sha256_vector() {
+        let response = digest_response(
+            DigestAlgorithm::Sha256,
+            "Mufasa",
+            "Circle of Life",
+            "http-auth@example.org",
+            "7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v",
+            "00000001",
+            "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ",
+            "GET",
+            "/dir/index.html",
+            Some("auth"),
+        );
+        assert_eq!(
+            response,
+            "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1"
+        );
+    }
+
+    #[test]
+    fn digest_without_qop_uses_the_legacy_formula() {
+        let without_qop = digest_response(
+            DigestAlgorithm::Md5,
+            "Mufasa",
+            "Circle Of Life",
+            "testrealm@host.com",
+            "dcd98b7102dd2f0e8b11d0f600bfb0c093",
+            "00000001",
+            "c",
+            "GET",
+            "/dir/index.html",
+            None,
+        );
+        assert_eq!(without_qop, "670fd8c2df070c60b045671b8b24ff02");
+    }
+
+    #[test]
+    fn auth_params_survive_commas_inside_quotes() {
+        let params = parse_auth_params(
+            "realm=\"a, b\", nonce=\"n1\", qop=\"auth,auth-int\", algorithm=SHA-256",
+        );
+        let map: std::collections::HashMap<_, _> = params.into_iter().collect();
+        assert_eq!(map.get("realm").map(String::as_str), Some("a, b"));
+        assert_eq!(map.get("qop").map(String::as_str), Some("auth,auth-int"));
+        assert_eq!(map.get("algorithm").map(String::as_str), Some("SHA-256"));
+    }
+
+    #[test]
+    fn digest_challenge_selects_qop_auth_and_algorithm() {
+        let challenge = challenge_from_params(parse_auth_params(
+            "realm=\"r\", nonce=\"n\", qop=\"auth-int,auth\", algorithm=SHA-256, opaque=\"o\"",
+        ))
+        .expect("challenge");
+        assert_eq!(challenge.algorithm, DigestAlgorithm::Sha256);
+        assert_eq!(challenge.qop.as_deref(), Some("auth"));
+        assert_eq!(challenge.opaque.as_deref(), Some("o"));
+        assert_eq!(challenge.nc, 0);
+    }
+
+    #[test]
+    fn digest_challenge_rejects_unsupported_modes() {
+        for header in [
+            "realm=\"r\", nonce=\"n\", algorithm=MD5-sess",
+            "realm=\"r\", nonce=\"n\", algorithm=SHA-256-sess",
+            "realm=\"r\", nonce=\"n\", qop=\"auth-int\"",
+            "realm=\"r\", nonce=\"n\", qop=\"auth-conf\"",
+            "realm=\"r\", nonce=\"n\r\nX-Injected: 1\"",
+            "realm=\"r\"",
+            "nonce=\"n\"",
+        ] {
+            assert!(
+                challenge_from_params(parse_auth_params(header)).is_none(),
+                "header={header}"
+            );
+        }
+    }
+
+    #[test]
+    fn digest_accepts_legacy_challenges_without_qop() {
+        let challenge = challenge_from_params(parse_auth_params("realm=\"r\", nonce=\"n\""))
+            .expect("legacy challenge");
+        assert_eq!(challenge.qop, None);
+        assert_eq!(challenge.algorithm, DigestAlgorithm::Md5);
     }
 }

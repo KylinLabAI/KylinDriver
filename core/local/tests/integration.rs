@@ -112,13 +112,95 @@ fn webdav_connector_roundtrip_and_stale_write() {
 }
 
 #[test]
-fn webdav_digest_only_server_is_reported_as_unsupported() {
+fn webdav_digest_supports_conditional_writes_and_deletes() {
     let dav = FakeDav::start();
     dav.digest_only.store(true, Ordering::SeqCst);
     let connector = WebDavConnector::new(dav.base_url(), "u", "p").unwrap();
+
+    let first = connector
+        .write("notes/conditional.txt", b"v1", None)
+        .unwrap()
+        .expect("PUT returns a marker");
+    let second = connector
+        .write("notes/conditional.txt", b"v2", Some(first.as_str()))
+        .unwrap()
+        .expect("conditional PUT returns a marker");
+    assert_ne!(first, second);
+
+    // A stale marker must still fail as `KD_E_STALE` even though the request is
+    // replayed once with a Digest header.
+    let err = connector
+        .write("notes/conditional.txt", b"v3", Some(first.as_str()))
+        .unwrap_err();
+    assert_eq!(err.code, KdCode::Stale);
+    assert_eq!(connector.read("notes/conditional.txt").unwrap(), b"v2");
+
+    connector
+        .delete("notes/conditional.txt", Some(second.as_str()))
+        .unwrap();
+    assert_eq!(
+        connector.read("notes/conditional.txt").unwrap_err().code,
+        KdCode::NotFound
+    );
+}
+
+#[test]
+fn webdav_digest_unsupported_algorithm_is_reported_as_unsupported() {
+    let dav = FakeDav::start();
+    dav.digest_only.store(true, Ordering::SeqCst);
+    dav.digest_unsupported.store(true, Ordering::SeqCst);
+    let connector = WebDavConnector::new(dav.base_url(), "u", "p").unwrap();
+
     let err = connector.list("", None).unwrap_err();
     assert_eq!(err.code, KdCode::Unsupported);
     assert!(err.message.to_ascii_lowercase().contains("digest"));
+}
+
+#[test]
+fn webdav_digest_wrong_credentials_map_to_auth_required() {
+    let dav = FakeDav::start();
+    dav.digest_only.store(true, Ordering::SeqCst);
+    let connector = WebDavConnector::new(dav.base_url(), "u", "wrong").unwrap();
+
+    // Basic fails, the Digest retry fails too; a second 401 after a real Digest
+    // attempt means bad credentials, not an unimplemented algorithm.
+    let err = connector.list("", None).unwrap_err();
+    assert_eq!(err.code, KdCode::AuthRequired);
+}
+
+#[test]
+fn webdav_digest_only_server_authenticates_after_the_challenge() {
+    let dav = FakeDav::start();
+    dav.digest_only.store(true, Ordering::SeqCst);
+    let connector = WebDavConnector::new(dav.base_url(), "u", "p").unwrap();
+
+    // First call pays the Basic round trip, caches the challenge, and retries
+    // with a Digest header the server can verify.
+    let marker = connector
+        .write("notes/digest.txt", b"secret", None)
+        .unwrap()
+        .expect("digest-authenticated PUT returns a marker");
+    assert_eq!(connector.read("notes/digest.txt").unwrap(), b"secret");
+    assert_eq!(connector.list("notes", None).unwrap().entries.len(), 1);
+
+    // The cached challenge means later calls go straight to Digest: one 401, then
+    // success for the first call, and no 401 at all afterwards.
+    let auth = dav.state.lock().unwrap().auth_headers.clone();
+    assert!(auth
+        .first()
+        .is_some_and(|header| header.starts_with("Basic ")));
+    assert!(
+        auth.iter().any(|header| header.starts_with("Digest ")),
+        "connector must answer the challenge: {auth:?}"
+    );
+    let before = dav.request_count();
+    connector.read("notes/digest.txt").unwrap();
+    assert_eq!(
+        dav.request_count(),
+        before + 1,
+        "a cached Digest challenge must not cost an extra 401 round trip"
+    );
+    assert!(marker.starts_with('"'));
 }
 
 #[test]
