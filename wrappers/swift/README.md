@@ -55,8 +55,9 @@ The XCFramework contains the `ios-arm64` device slice plus the
 resolves every entry point from the process-wide symbol scope
 (`dlsym(RTLD_DEFAULT, …)`) because the archive is linked into the app binary;
 the required-symbol check and error reporting are the same as the macOS
-`dlopen` lane. Add `-Wl,-all_load` if the linker strips symbols that are only
-referenced through `dlsym`.
+`dlopen` lane. Set `-Wl,-all_load` on the host target (the iOS sample does):
+because the symbols are only reached through `dlsym`, an archive without it is
+stripped and the wrapper fails with "missing kd_client_new".
 
 ## Use
 

@@ -41,6 +41,13 @@ In **Runner → Build Phases → Link Binary With Libraries**, add
 Runner target). Set **Embed** to **Do Not Embed**: it is a static framework and
 its slice is linked into the Runner binary.
 
+Then set **Runner → Build Settings → Other Linker Flags** (`OTHER_LDFLAGS`) to
+`$(inherited) -Wl,-all_load`. Every `kd_*` call goes through
+`dlsym(RTLD_DEFAULT)`, so nothing references the archive members at link time and
+without `-all_load` the linker drops all of them (the app then fails with
+"missing kd_client_new"). Each build setting can live in `ios/Runner.xcconfig`
+for a reproducible checkout.
+
 No dylib is loaded at runtime. `package:kylindriver` opens
 `DynamicLibrary.process()` on iOS, so `KYLINDRIVER_LIBRARY` must stay unset and
 there is no `.so`/`.dylib` to copy into the bundle. `XE-20` still hides a
