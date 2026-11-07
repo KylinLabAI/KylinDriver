@@ -6,8 +6,8 @@ the same provider trait as the Rust connectors:
 - **iCloud (CloudKit)** — `icloud/KDICloudBridge.swift`, for iOS and macOS only.
   iCloud has no web API; this connector stores data in the app's own iCloud
   container and is absent from other platforms' binaries.
-- **HUAWEI Drive Kit** — OHOS native bridge; other platforms use the REST
-  connector in `../cloud/`.
+- **HUAWEI Drive** — no native bridge exists in v0.1; every native platform,
+  OHOS included, uses the REST connector in `../local/src/connector/huawei.rs`.
 
 Native bridges contain transport and platform-auth code only. Sync policy,
 conflict resolution, and encryption stay in the Rust kernel.

@@ -9,7 +9,7 @@ All commands run from the repository root (the directory that contains `scripts/
 ## What this repository is
 
 - **Classification: SDK library** — no app, no server, no daemon, therefore no ports or service configuration.
-- Layers: `core/local` (Rust kernel `kylindriver`: `StorageClient`, provider registry, sync engine, offline queue, LWW, crypto vault, FFI adapter), `core/cloud` (WebDAV / Google Drive / OneDrive / HUAWEI Drive connectors), `core/native` (iCloud CloudKit bridge, HUAWEI Drive Kit).
+- Layers: `core/local` (Rust kernel `kylindriver`: `StorageClient`, provider registry, sync engine, offline queue, LWW, crypto vault, FFI adapter), `core/cloud` (WebDAV / Google Drive / OneDrive / HUAWEI Drive connectors), `core/native` (iCloud CloudKit bridge only — HUAWEI Drive uses the REST connector).
 - Bindings: `wrappers/dart`, `swift`, `kotlin`, `node`, `js-lite`, `python`, `go` — thin, zero-compute forwarders over the C ABI (`libkylindriver` + the generated `kylindriver.h`).
 - Target platforms: `darwin-arm64`, `darwin-x64`, `ios-*`, `android-arm64`, `linux-*`, `windows-*`, and `wasm32` (build-time slug) for `wrappers/js-lite`.
 - Consumers receive prebuilt `os-arch` binaries; they never compile the Rust core and never `git`-depend on this repo.
