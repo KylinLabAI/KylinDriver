@@ -18,7 +18,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 # unchanged; the web target builds with `--no-default-features`, which drops
 # `rusqlite`/`reqwest` from the graph and selects the in-memory host backends.
 default = ["native"]
-native = ["rusqlite", "reqwest"]
+native = ["rusqlite", "reqwest", "md-5"]
 # Link the Swift CloudKit bridge into Apple binaries (core/native/icloud).
 # Enabled by `KYLINDRIVER_CARGO_FEATURES=icloud-bridge scripts/build.py build`; off by default so
 # non-Apple builds and the default test gate never need the Swift toolchain.
@@ -31,6 +31,8 @@ aes-gcm = "0.10"
 argon2 = "0.5"
 rand = "0.8"
 sha2 = "0.10"
+# Digest auth for WebDAV (RFC 7616) needs MD5 as well as SHA-256.
+md-5 = { version = "0.10", optional = true }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
