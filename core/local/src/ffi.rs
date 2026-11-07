@@ -440,6 +440,12 @@ pub unsafe extern "C" fn kd_get(
     cap: u64,
     out_len: *mut u64,
 ) -> kd_result {
+    // The two-call protocol asks for the size with `buf = null, cap = 0`. A
+    // null buffer with a non-zero capacity cannot be honoured and is a caller
+    // bug, so it is an invalid argument rather than a too-small buffer.
+    if buf.is_null() && cap > 0 {
+        return KD_E_INVALID_ARG;
+    }
     let mut data = Vec::new();
     let result = guard(|| {
         let client = client_ref(client)?;

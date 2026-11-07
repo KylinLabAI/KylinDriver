@@ -34,6 +34,35 @@ from webdav_server import DavServer  # noqa: E402
 
 SERVER = DavServer()
 CASE_LIST = Path(__file__).resolve().parents[3] / "test" / "case_lists" / "core.json"
+REPORT_SCHEMA = 1  # frozen by sdk-wrapper-e2e-plan.md Phase 0
+
+
+def payload_of(case: dict) -> bytes:
+    if "payload_utf8" in case:
+        return case["payload_utf8"].encode("utf-8")
+    if "payload_base64" in case:
+        return base64.b64decode(case["payload_base64"], validate=True)
+    return b"x"  # error cases still need a non-empty body
+
+
+def emit_report(cases: list[dict], hashes: dict[str, str], list_order: list[str]) -> None:
+    """Write the cross-language report when the build engine asks for one."""
+    target = os.environ.get("KYLINDRIVER_REPORT_PATH")
+    if not target:
+        return
+    report = {
+        "schema": REPORT_SCHEMA,
+        "platform": os.environ.get("KYLINDRIVER_PLATFORM", ""),
+        "language": "python",
+        "wrapper_version": os.environ.get("KYLINDRIVER_WRAPPER_VERSION", "0.1.0"),
+        "core_version": os.environ.get("KYLINDRIVER_CORE_VERSION", "unknown"),
+        "cases": cases,
+        "hashes": dict(sorted(hashes.items())),
+        "list_order": list_order,
+    }
+    path = Path(target)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def wait_for(what: str, predicate, timeout: float = 15.0) -> None:
@@ -99,7 +128,12 @@ class WrapperTest(unittest.TestCase):
     def test_golden_case_list(self) -> None:
         """Run the shared cross-language corpus through this wrapper (TASK-505)."""
         corpus = json.loads(CASE_LIST.read_text(encoding="utf-8"))
-        self.assertEqual(corpus["schema"], 1)
+        # Schema 2 adds the behavioural `e2e` block; the `cases` reach below is unchanged.
+        self.assertIn(corpus["schema"], (1, 2))
+
+        cases: list[dict] = []
+        hashes: dict[str, str] = {}
+        list_order: list[str] = []
 
         for case in corpus["cases"]:
             case_id = case["id"]
@@ -112,6 +146,14 @@ class WrapperTest(unittest.TestCase):
                 if expect_error is None:
                     self.fail(f"{case_id}: unexpected {err.name}: {err.message}")
                 self.assertEqual(err.name, expect_error, case_id)
+                cases.append(
+                    {
+                        "id": case_id,
+                        "status": "pass",
+                        "detail": "typed error matched",
+                        "code": err.name,
+                    }
+                )
                 continue
 
             if expect_error is not None:
@@ -128,7 +170,18 @@ class WrapperTest(unittest.TestCase):
                     case_id,
                 )
 
+            if op == "put":
+                hashes[case["path"]] = hashlib.sha256(payload_of(case)).hexdigest()
+            elif op == "get":
+                hashes[case["path"]] = hashlib.sha256(result).hexdigest()
+            elif op == "list" and case["path"] == "":
+                list_order = [item["path"] for item in result["items"]]
+            cases.append(
+                {"id": case_id, "status": "pass", "detail": "operation matched the corpus"}
+            )
+
         wait_for("golden delete", lambda: SERVER.bytes_of("bin/blob.bin") is None)
+        emit_report(cases, hashes, list_order)
 
     def _run_case(self, case: dict):
         op = case["op"]

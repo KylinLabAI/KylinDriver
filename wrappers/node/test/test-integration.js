@@ -29,6 +29,46 @@ const kd = require('../index.js');
 
 const STUB = { handle: null };
 const CASE_LIST = path.resolve(__dirname, '..', '..', '..', 'test', 'case_lists', 'core.json');
+const REPORT_SCHEMA = 1; // frozen by sdk-wrapper-e2e-plan.md Phase 0
+
+/** The bytes a corpus put carries; error cases still need a non-empty body. */
+function payloadOf(testCase) {
+    if (typeof testCase.payload_utf8 === 'string') {
+        return Buffer.from(testCase.payload_utf8, 'utf8');
+    }
+    if (typeof testCase.payload_base64 === 'string') {
+        return Buffer.from(testCase.payload_base64, 'base64');
+    }
+    return Buffer.from('x');
+}
+
+function sha256(buffer) {
+    return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+/** Write the cross-language report when the build engine asks for one. */
+function emitReport(cases, hashes, listOrder) {
+    const target = process.env.KYLINDRIVER_REPORT_PATH;
+    if (!target) {
+        return;
+    }
+    const digest = {};
+    for (const key of Object.keys(hashes).sort()) {
+        digest[key] = hashes[key];
+    }
+    const document = {
+        schema: REPORT_SCHEMA,
+        platform: process.env.KYLINDRIVER_PLATFORM || '',
+        language: 'node',
+        wrapper_version: process.env.KYLINDRIVER_WRAPPER_VERSION || '0.1.0',
+        core_version: process.env.KYLINDRIVER_CORE_VERSION || 'unknown',
+        cases,
+        hashes: digest,
+        list_order: listOrder,
+    };
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, `${JSON.stringify(document, null, 2)}\n`);
+}
 
 /** A client + provider against the stub, each with its own data directory. */
 function makeSession(label) {
@@ -113,7 +153,12 @@ test('the shared golden corpus produces the same hashes and ordering here', { sk
     const { provider } = session(t);
 
     const corpus = JSON.parse(fs.readFileSync(CASE_LIST, 'utf8'));
-    assert.equal(corpus.schema, 1);
+    // Schema 2 adds the behavioural `e2e` block; the `cases` loop is unchanged.
+    assert.ok([1, 2].includes(corpus.schema));
+
+    const cases = [];
+    const hashes = {};
+    let listOrder = [];
 
     for (const testCase of corpus.cases) {
         const id = testCase.id;
@@ -123,16 +168,18 @@ test('the shared golden corpus produces the same hashes and ordering here', { sk
         } catch (err) {
             assert.ok(testCase.expect_error, `${id}: unexpected ${err.codeName}: ${err.message}`);
             assert.equal(err.codeName, testCase.expect_error, id);
+            cases.push({
+                id,
+                status: 'pass',
+                detail: 'typed error matched',
+                code: err.codeName,
+            });
             continue;
         }
         assert.ok(!testCase.expect_error, `${id}: expected ${testCase.expect_error}, it succeeded`);
 
         if (testCase.op === 'get' && testCase.sha256) {
-            assert.equal(
-                crypto.createHash('sha256').update(result).digest('hex'),
-                testCase.sha256,
-                id,
-            );
+            assert.equal(sha256(result), testCase.sha256, id);
         }
         if (testCase.expected_paths) {
             assert.deepEqual(
@@ -141,11 +188,20 @@ test('the shared golden corpus produces the same hashes and ordering here', { sk
                 id,
             );
         }
+        if (testCase.op === 'put') {
+            hashes[testCase.path] = sha256(payloadOf(testCase));
+        } else if (testCase.op === 'get') {
+            hashes[testCase.path] = sha256(result);
+        } else if (testCase.op === 'list' && testCase.path === '') {
+            listOrder = result.items.map((item) => item.path);
+        }
+        cases.push({ id, status: 'pass', detail: 'operation matched the corpus' });
     }
 
     assert.ok(
         await support.waitFor(async () => (await STUB.handle.bytesOf('bin/blob.bin')) === null),
     );
+    emitReport(cases, hashes, listOrder);
 });
 
 /** Runs one corpus case, with no expectations of its own. */

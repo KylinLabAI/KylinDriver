@@ -1,0 +1,59 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://gitee.com/KylinLab/KylinDriver/blob/master/test/case_lists/report.schema.json",
+  "title": "KylinDriver cross-language E2E report (frozen)",
+  "description": "One artifact per (platform, language). Frozen in Phase 0 of sdk-wrapper-e2e-plan.md; the report-diff tool compares these documents across languages (XL-01), OSes (XL-02) and reduced subsets (XL-03/XL-04).",
+  "type": "object",
+  "required": [
+    "schema",
+    "platform",
+    "language",
+    "wrapper_version",
+    "core_version",
+    "cases",
+    "hashes",
+    "list_order"
+  ],
+  "properties": {
+    "schema": { "const": 1 },
+    "platform": {
+      "type": "string",
+      "pattern": "^(windows|darwin|linux)-[a-z0-9]+$"
+    },
+    "language": { "type": "string", "minLength": 1 },
+    "wrapper_version": { "type": "string", "minLength": 1 },
+    "core_version": { "type": "string", "minLength": 1 },
+    "abi_version": { "type": "integer" },
+    "generated_at": { "type": "string" },
+    "cases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "status", "detail"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "status": { "enum": ["pass", "fail", "skip"] },
+          "detail": { "type": "string" },
+          "code": {
+            "type": "string",
+            "pattern": "^KD_[A-Z_]+$"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "hashes": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+    },
+    "list_order": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "error_codes": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    }
+  },
+  "additionalProperties": false
+}
