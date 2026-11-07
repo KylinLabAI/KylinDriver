@@ -132,7 +132,7 @@ with Client("./data", interval_ms=60_000) as client:
 
 ### Other language bindings
 
-`wrappers/dart`, `swift`, `kotlin`, `node`, `js-lite` and `go` are consumed as packages/modules (Flutter pub package, Swift Package, Maven artifact, npm package, WASM bundle, Go module). Their in-repo test commands are dispatched by `scripts/build.py test --lang <lang>`; run them through that entry rather than by hand. `examples/dart_with_core` and `examples/dart_with_wrapper` currently contain only `.gitkeep` placeholders, so there is no committed Dart demo to run.
+`wrappers/dart`, `swift`, `kotlin`, `node`, `js-lite` and `go` are consumed as packages/modules (Flutter pub package, Swift Package, Maven artifact, npm package, WASM bundle, Go module). Their in-repo test commands are dispatched by `scripts/build.py test --lang <lang>`; run them through that entry rather than by hand. Both Dart examples are committed and runnable: `examples/dart_with_core` (`bin/main.dart`, `dart:ffi` over a prebuilt core) and `examples/dart_with_wrapper` (`lib/main.dart`, Flutter over `wrappers/dart`); see their READMEs for the run steps.
 
 There are **no fixed ports or port env vars**: the WebDAV fixtures used by the Python suite and E2E start a loopback HTTP server on an ephemeral port chosen at runtime.
 
@@ -171,9 +171,9 @@ It reads `build/dist/` (or builds and packages first when it is empty), derives 
 - **Environment variables**: `KYLINDRIVER_LIBRARY` (library file, all wrappers), `KYLINDRIVER_LIB_DIR` (example build-script directory), `KYLINDRIVER_CRED_STORE=memory` (headless credential store), `KYLIN_OPC_DIR` / `KYLINARTIFACTS_DIR` / `KYLIN_ARTIFACTS_REPO` / `KYLINARTIFACTS_VERSION` (publish tooling). No ports, no daemon config.
 - **Runtime files** go to the system temp directory, never into the repository tree.
 - **Caveats found while writing this doc**:
-  - `examples/dart_with_core` and `examples/dart_with_wrapper` are empty (`.gitkeep` only), while `README.md` lists them as Dart integration demos — they cannot be run as committed.
+  - The two Dart examples are real, committed hosts: `examples/dart_with_core/bin/main.dart` calls the C ABI through `dart:ffi` (set `KYLINDRIVER_LIBRARY` to the built library), and `examples/dart_with_wrapper/lib/main.dart` is the Flutter reference app over `wrappers/dart` (a `path:` dependency, for development verification).
   - `examples/rust_egui/README.md` still carries the co-dev-loop exit-gate TODO (`v0.1.0-rc1` release manifest wiring); until then the `vendor/kylindriver` dev link or `KYLINDRIVER_LIB_DIR` is required.
-  - `wrappers/js-lite` remote provider I/O returns typed-unavailable in v0.1 (browser transport not yet registered), so a web demo only exercises the in-memory local-first core.
+  - Remote provider I/O in `wrappers/js-lite` is host-supplied: after `attach_transport(providerId, transport)` registers a synchronous transport, remote reads, merged listings, and sync flushes reach the host store; without one, a server operation returns the typed `KD_E_PROVIDER_UNAVAILABLE` (code 4). Because the kernel is blocking while browser `fetch` is asynchronous, the SDK must run in a worker (synchronous XHR).
 
 ---
 
