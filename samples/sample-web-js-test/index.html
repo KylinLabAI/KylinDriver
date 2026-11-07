@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KylinDriver — Web (WASM) sample</title>
+  <style>
+    body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 2rem; color: #16181d; }
+    h1 { font-size: 1.3rem; }
+    #summary { margin: 1rem 0; font-weight: 600; }
+    table { border-collapse: collapse; width: 100%; max-width: 60rem; }
+    th, td { text-align: left; padding: .35rem .6rem; border-bottom: 1px solid #e3e5e8; }
+    tr.fail td { color: #b3261e; }
+    tr.skip td { color: #6b6f76; }
+    code { background: #f1f3f5; padding: .1rem .3rem; border-radius: 3px; }
+    button { margin-top: 1rem; padding: .4rem .9rem; }
+  </style>
+</head>
+<body>
+  <h1>KylinDriver — browser WASM sample</h1>
+  <p>
+    Runs the local-first subset of the shared corpus through the js-lite binding.
+    Start a static server at the repo root and open
+    <code>/samples/sample-web-js-test/?self-test=1</code>.
+  </p>
+  <div id="summary">Loading…</div>
+  <table>
+    <thead><tr><th>Status</th><th>Case</th><th>Detail</th></tr></thead>
+    <tbody id="results"></tbody>
+  </table>
+  <button id="download" hidden>Download report JSON</button>
+  <script type="module" src="./runner.js"></script>
+</body>
+</html>

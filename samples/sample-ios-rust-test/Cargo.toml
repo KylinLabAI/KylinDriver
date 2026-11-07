@@ -1,0 +1,14 @@
+[package]
+name = "sample-ios-rust-test"
+version = "0.1.0"
+edition = "2021"
+description = "iOS arm64 Rust sample: the shared corpus runner for the simulator/device"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "sampleIOSRustTest"
+path = "src/main.rs"
+
+[dependencies]
+kylindriver-e2e = { path = "../e2e/rust" }

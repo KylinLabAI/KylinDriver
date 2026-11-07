@@ -7,21 +7,21 @@
       "toolchain": "python",
       "case_list": "in-process",
       "entry": "test/wrappers/test_wrapper_conformance.py",
-      "note": "Runs the shared corpus through the ctypes binding and compares the observations with the raw C ABI run."
+      "note": "Runs the shared corpus through the ctypes binding and compares the observations with the raw C ABI run. `samples/sample-{win,mac,linux}-python-test` run the same corpus through `samples/e2e/python` and write the diffable report."
     },
     {
       "lang": "node",
       "toolchain": "node",
       "case_list": "wrapper-suite",
       "entry": "wrappers/node/test/test-integration.js",
-      "note": "The binding's own suite loads the shared corpus; run by `python scripts/build.py test --lang node`."
+      "note": "The binding's own suite loads the shared corpus; run by `python scripts/build.py test --lang node`. `samples/sample-{win,mac,linux}-node-test` (`samples/e2e/node`) run the same corpus and write the diffable report."
     },
     {
       "lang": "js-lite",
       "toolchain": "node",
-      "case_list": "pending",
-      "entry": "wrappers/js-lite/test/smoke.test.mjs",
-      "note": "WASM smoke covers local-first behaviour with its own fixtures; the shared corpus needs the wasm build staged by `build.py test --lang js-lite`."
+      "case_list": "sample-runner",
+      "entry": "samples/sample-web-js-test/runner.js",
+      "note": "WASM smoke covers local-first behaviour with its own fixtures; `samples/sample-web-js-test` runs the local-first corpus subset in a browser against `build/wasm32/browser/pkg` and writes the report `XL-03` consumes."
     },
     {
       "lang": "dart",
@@ -47,9 +47,9 @@
     {
       "lang": "go",
       "toolchain": "go",
-      "case_list": "pending",
-      "entry": "wrappers/go/test.sh",
-      "note": "cgo wrapper suite covers the client surface; the shared corpus is not yet wired in."
+      "case_list": "sample-runner",
+      "entry": "samples/e2e/go/runner.go",
+      "note": "cgo wrapper suite covers the client surface; `samples/sample-{win,mac,linux}-go-test` run the shared corpus through `samples/e2e/go` and write the diffable report. The mobile lanes live in `samples/sample-{android,ios,ohos}-rust-test`."
     },
     {
       "lang": "java",

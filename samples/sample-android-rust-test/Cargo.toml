@@ -1,0 +1,14 @@
+[package]
+name = "sample-android-rust-test"
+version = "0.1.0"
+edition = "2021"
+description = "Android arm64 Rust sample: the shared corpus runner against the packaged slice"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "sampleAndroidRustTest"
+path = "src/main.rs"
+
+[dependencies]
+kylindriver-e2e = { path = "../e2e/rust" }
