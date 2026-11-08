@@ -74,6 +74,9 @@ jobs:
     if: startsWith(github.event.inputs.RELEASE_TAG, 'v') && !contains(github.event.inputs.RELEASE_TAG, '-rc')
     needs: verify-version
     runs-on: ${{ matrix.os }}
+    env:
+      # Official Apple slices ship the iCloud bridge, like the RC lane in `ci.yml`.
+      KYLINDRIVER_CARGO_FEATURES: ${{ (startsWith(matrix.platform, 'darwin') || startsWith(matrix.platform, 'ios')) && 'icloud-bridge' || '' }}
     strategy:
       fail-fast: false
       matrix:

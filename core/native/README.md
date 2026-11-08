@@ -76,3 +76,28 @@ never need the Swift toolchain; `scripts/build.py` refuses
   the server-assigned `modificationDate` — still needs one pass against a real
   entitled, signed container before an iCloud build ships. A green test suite
   does not by itself prove the live wire contract.
+
+## Apple delivery lanes
+
+The Apple lanes turn the feature on, so the binaries they publish actually carry
+a CloudKit provider:
+
+- `.github/workflows/ci.yml` — the RC `build-libs` job sets
+  `KYLINDRIVER_CARGO_FEATURES=icloud-bridge` on the darwin/ios rows only, so the
+  staged `darwin-arm64` / `darwin-x64` slices carry the bridge. The `test` job
+  stays unbridged on purpose: the wrapper samples link the plain core, and only
+  the delivered slices are bridged.
+- `.github/workflows/release.yml` — the official `build-libs` job does the same,
+  so the released darwin slices are bridged too.
+- `.woodpecker/ci-macos.yaml` — exports the feature before the darwin builds,
+  keeps it on for the `ios-arm64` slice, and unsets it before the Android slice
+  (the feature is Apple-only).
+
+A slice built without the feature has no CloudKit provider at all: the Rust
+connector is present but its bridge symbols are missing, so the provider never
+registers. There is no runtime switch.
+
+Residual: these rows need macOS runners with Xcode and a provisioned CloudKit
+container. The desktop host this repository is developed on cannot compile,
+link or execute the Swift bridge, so the lane configuration is review-only
+there.
