@@ -147,15 +147,18 @@ them together. No `module.json5` entry and no `System.loadLibrary` call is
 needed: the ArkTS `import` of `libkylindriver_napi.so` triggers the OHOS NAPI
 loader, which runs the shim's constructor and registers the module.
 
-### Credential store limit on OHOS
+### Credential store on OHOS
 
-The v0.1 core cannot reach a platform secure store on OHOS (`keyring` ships no
-OHOS backend). The C ABI offers no credential-store field, so the only selector
-is `KYLINDRIVER_CRED_STORE`; an ArkTS app has no process environment to set it
-in. The shim therefore seeds `KYLINDRIVER_CRED_STORE=memory` when the module is
-registered, unless the host already chose a store. Credentials then live in
-process memory only - they are never persisted, and they are gone when the app
-process exits.
+OHOS ships no `keyring` backend, so `core/local/src/cred/huks.rs` implements the
+`CredStore` trait on the HUKS universal keystore. Each `cred_ref` gets its own
+device-bound AES-256-GCM key, and only an envelope (`KDHK` header, nonce, AE tag,
+ciphertext) is written under `<data_dir>/kylindriver/creds/`. When HUKS no longer
+finds that key, the credential reads as absent so the caller re-authenticates
+instead of wedging the sync loop.
+
+The C ABI offers no credential-store field, so `KYLINDRIVER_CRED_STORE` remains
+the only selector; `memory` is meant for tests. The HUKS calls themselves need a
+real OHOS runtime, so this lane is not executed on the desktop CI host.
 
 ## Native symbol and loading story
 

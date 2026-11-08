@@ -29,8 +29,10 @@ hdc shell "cd /data/local/tmp/kd && KYLINDRIVER_E2E_STUB=http://10.0.2.2:8123/ K
 hdc file recv /data/local/tmp/kd/report-ohos-arm64-cpp.json
 ```
 
-OHOS has no `keyring` backend (`core/local/Cargo.toml`), so the memory credential
-store is mandatory.
+`KYLINDRIVER_CRED_STORE=memory` keeps the self-test hermetic. Without it the
+core persists credentials through HUKS (`core/local/src/cred/huks.rs`); that
+path needs a device keystore and an app identity, which this `hdc shell` run
+does not provide.
 
 ## Status
 

@@ -14,7 +14,11 @@ use crate::content::FsBlobStore;
 #[cfg(not(feature = "native"))]
 use crate::content::{BlobStore, MemoryBlobStore};
 use crate::cred::load_json;
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "native",
+    not(target_arch = "wasm32"),
+    not(target_env = "ohos")
+))]
 use crate::cred::OsCredStore;
 use crate::cred::{store_json, CredStore, MemoryCredStore, OAuthCredential, WebDavCredential};
 use crate::error::{KdError, Result};
@@ -211,7 +215,12 @@ impl StorageClient {
                 if memory_requested {
                     Arc::new(MemoryCredStore::new())
                 } else {
-                    #[cfg(not(target_arch = "wasm32"))]
+                    // OHOS has no keyring backend; HUKS holds the per-credential
+                    // AES key and the ciphertext lives next to the metadata.
+                    #[cfg(all(not(target_arch = "wasm32"), target_env = "ohos"))]
+                    let store: Arc<dyn CredStore> =
+                        Arc::new(crate::cred::huks::OhosHuksStore::new(&root.join("creds"))?);
+                    #[cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))]
                     let store: Arc<dyn CredStore> = Arc::new(OsCredStore::new());
                     #[cfg(target_arch = "wasm32")]
                     let store: Arc<dyn CredStore> = Arc::new(MemoryCredStore::new());

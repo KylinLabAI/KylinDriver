@@ -15,6 +15,7 @@ fn main() {
 
     let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     link_icloud_bridge(&crate_dir);
+    link_ohos_huks();
 
     let out_dir = crate_dir
         .parent()
@@ -132,6 +133,48 @@ fn link_icloud_bridge(crate_dir: &Path) {
     for framework in ["CloudKit", "Foundation", "Security", "CryptoKit"] {
         println!("cargo:rustc-link-arg=-Wl,-framework,{framework}");
     }
+}
+
+/// Link the OHOS keystore NDK (`libhuks_ndk.z.so`), which `cred::huks` calls
+/// through `OH_Huks_*`. Only OHOS builds need it, so no other target requires
+/// the OHOS SDK to compile this crate.
+fn link_ohos_huks() {
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("ohos") {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=OHOS_NDK");
+    println!("cargo:rerun-if-env-changed=DEVECO_SDK_HOME");
+    if let Some(dir) = ohos_lib_dir() {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
+    // The linker appends `.so` to the name, so `huks_ndk.z` resolves
+    // `libhuks_ndk.z.so`; OHOS keeps that `.z` suffix on system libraries.
+    println!("cargo:rustc-link-lib=dylib=huks_ndk.z");
+}
+
+/// `<ndk>/sysroot/usr/lib/<arch>` for the current target arch, when the OHOS
+/// NDK is discoverable from the environment.
+fn ohos_lib_dir() -> Option<PathBuf> {
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "aarch64-linux-ohos",
+        Ok("arm") => "arm-linux-ohos",
+        Ok("x86_64") => "x86_64-linux-ohos",
+        _ => return None,
+    };
+    let native = match env::var_os("OHOS_NDK") {
+        Some(ndk) => PathBuf::from(ndk),
+        None => {
+            let home = PathBuf::from(env::var_os("DEVECO_SDK_HOME")?);
+            let modern = home.join("default").join("openharmony").join("native");
+            if modern.is_dir() {
+                modern
+            } else {
+                home.join("native")
+            }
+        }
+    };
+    let dir = native.join("sysroot").join("usr").join("lib").join(arch);
+    dir.is_dir().then_some(dir)
 }
 
 /// Directories the Swift linker needs: the toolchain's own runtime dir (holds the

@@ -60,13 +60,10 @@ keyring = { version = "3", default-features = false, features = ["apple-native"]
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_env = "ohos")))'.dependencies]
 keyring = { version = "3", default-features = false, features = ["sync-secret-service"] }
 
-# OHOS: no secret-service/dbus is available in the OHOS cross environment (the
-# dbus backend failed the ohos-arm64 build; pipeline #7), and keyutils is
-# unproven there — ship keyring with NO backend for now. The host selects a
-# non-OS credential store (memory or a host-injected store) on OHOS; recorded as
-# a v0.1 known limit.
-[target.'cfg(target_env = "ohos")'.dependencies]
-keyring = { version = "3", default-features = false }
+# OHOS: no keyring backend is available (the cross environment has no
+# secret-service/dbus, and keyutils is unproven), so no keyring dependency is
+# declared for it. `src/cred/huks.rs` keeps credentials in the HUKS keystore
+# instead, encrypted with a device-bound AES-256-GCM key.
 
 [build-dependencies]
 cbindgen = "0.27"
