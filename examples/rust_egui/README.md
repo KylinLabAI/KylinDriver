@@ -72,8 +72,9 @@ FFI layer are identical on every target.
 ## Known limits surfaced by design
 
 - iCloud is Apple-only: on other platforms the row is correctly disabled.
-- HUAWEI chunked upload is not implemented (`core/cloud/README.md`) and the
-  iCloud inline path caps at 16 MiB — large files are unsupported, not broken.
+- iCloud transfers move in 16 MiB parts (resumable upload and download), so a
+  very large file costs one bridge round trip per part; a write within 16 MiB
+  crosses inline in a single call, while every read plans its geometry first.
 - WebDAV credentials typed into the connect form are held in memory only and
   are never written to the on-screen log (the core's own credential handling
   applies on top).

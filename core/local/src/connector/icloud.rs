@@ -11,10 +11,17 @@
 //! `--features icloud-bridge`) `probe` reports unavailable and every operation
 //! returns `KD_E_PROVIDER_UNAVAILABLE`, so the chooser hides the row instead of
 //! failing mid-sync.
+//!
+//! Transfers above the bridge's 16 MiB inline limit travel in parts: uploads
+//! open a resumable session (`writeBegin`), replay idempotent parts
+//! (`writePart`), and publish only after every part of the session is proven
+//! present (`writeCommit`); reads plan their geometry (`readBegin`) and fetch
+//! bounded slices (`readPart`). The kernel's chunk manifest therefore survives
+//! a crash with the provider-side parts already landed.
 
-use crate::connector::Connector;
+use crate::connector::{chunk_plan, chunk_range, Connector};
 use crate::error::{KdCode, KdError, Result};
-use crate::model::{Page, ProbeInfo, RemoteEntry};
+use crate::model::{ChunkSession, Page, ProbeInfo, RemoteEntry};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -22,6 +29,18 @@ use std::sync::Arc;
 
 /// Chooser label. iCloud is honestly scoped to the app's own container (§3.12).
 pub const ICLOUD_LABEL: &str = "iCloud Drive (CloudKit container)";
+
+/// Bodies at or below this size cross the bridge inline; larger reads assemble
+/// their bytes from bounded `readBegin` / `readPart` replies (plan §9.2 R-05).
+pub const ICLOUD_INLINE_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Part size for chunked transfers. One part is one bounded bridge request, so
+/// the host's memory does not grow with the file.
+pub const ICLOUD_CHUNK_SIZE: u64 = 16 * 1024 * 1024;
+
+/// Base64 length of one 16 MiB body plus slack. A reply above this is a broken
+/// bridge, not a file, and must not be decoded into an unbounded buffer.
+const ICLOUD_MAX_INLINE_REPLY: usize = 24 * 1024 * 1024;
 
 /// Request side of the bridge protocol. Field names are camelCase because the
 /// Swift bridge is the other end of this contract.
@@ -50,6 +69,48 @@ enum BridgeRequest<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         expect: Option<&'a str>,
     },
+    /// Plan a bounded read: the bridge answers with the size, whether the bytes
+    /// live in parts, and the part geometry.
+    ReadBegin {
+        path: &'a str,
+    },
+    /// One bounded slice of a file.
+    ReadPart {
+        path: &'a str,
+        part: i64,
+    },
+    /// Open a resumable upload; the reply carries the session token every
+    /// `WritePart` must replay.
+    WriteBegin {
+        path: &'a str,
+        total: u64,
+        count: i64,
+        chunk_size: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expect: Option<&'a str>,
+    },
+    /// One idempotent part upload.
+    WritePart {
+        path: &'a str,
+        session: &'a str,
+        part: i64,
+        data: &'a str,
+    },
+    /// Publish the file once every part of the session has landed.
+    WriteCommit {
+        path: &'a str,
+        session: &'a str,
+        count: i64,
+        total: u64,
+        chunk_size: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expect: Option<&'a str>,
+    },
+    /// Drop the session's staged parts.
+    WriteAbort {
+        path: &'a str,
+        session: &'a str,
+    },
 }
 
 /// Response side of the bridge protocol. `code` uses the append-only numeric
@@ -66,6 +127,33 @@ struct BridgeResponse {
     next: Option<String>,
     data: Option<String>,
     marker: Option<String>,
+    /// Chunked transfer metadata (`readBegin` / `writeBegin`).
+    session: Option<String>,
+    size: Option<i64>,
+    chunked: Option<bool>,
+    count: Option<i64>,
+    chunk_size: Option<i64>,
+}
+
+impl BridgeResponse {
+    /// Decodes the base64 body of a read reply.
+    fn content(&self, what: &str) -> Result<Vec<u8>> {
+        let data = self.data.as_deref().ok_or_else(|| {
+            KdError::internal(format!("CloudKit bridge returned no content for {what}"))
+        })?;
+        if data.len() > ICLOUD_MAX_INLINE_REPLY {
+            return Err(KdError::internal(format!(
+                "{what}: bridge reply carries {} bytes of base64, above the \
+                 {ICLOUD_MAX_INLINE_REPLY}-byte bound",
+                data.len()
+            )));
+        }
+        BASE64.decode(data.as_bytes()).map_err(|err| {
+            KdError::internal(format!(
+                "CloudKit bridge content is not valid base64: {err}"
+            ))
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,17 +226,38 @@ fn default_transport() -> Arc<dyn CloudKitTransport> {
 /// folders, so every listed entry is a record and `is_dir` is always false.
 pub struct ICloudConnector {
     transport: Arc<dyn CloudKitTransport>,
+    chunk_size: u64,
 }
 
 impl ICloudConnector {
     pub fn new() -> ICloudConnector {
         ICloudConnector {
             transport: default_transport(),
+            chunk_size: ICLOUD_CHUNK_SIZE,
         }
     }
 
     pub fn with_transport(transport: Arc<dyn CloudKitTransport>) -> ICloudConnector {
-        ICloudConnector { transport }
+        ICloudConnector {
+            transport,
+            chunk_size: ICLOUD_CHUNK_SIZE,
+        }
+    }
+
+    /// Test seam: a smaller part size exercises multi-part transfers without
+    /// 16 MiB bodies. Production callers use [`ICloudConnector::new`].
+    pub fn with_transport_and_chunk_size(
+        transport: Arc<dyn CloudKitTransport>,
+        chunk_size: u64,
+    ) -> ICloudConnector {
+        ICloudConnector {
+            transport,
+            chunk_size: if chunk_size == 0 {
+                ICLOUD_CHUNK_SIZE
+            } else {
+                chunk_size
+            },
+        }
     }
 
     fn perform(&self, request: &BridgeRequest<'_>) -> Result<BridgeResponse> {
@@ -225,18 +334,62 @@ impl Connector for ICloudConnector {
     }
 
     fn read(&self, path: &str) -> Result<Vec<u8>> {
-        let response = self.perform(&BridgeRequest::Read { path })?;
-        let data = response
-            .data
-            .ok_or_else(|| KdError::internal("CloudKit bridge returned no content"))?;
-        BASE64.decode(data.as_bytes()).map_err(|err| {
-            KdError::internal(format!(
-                "CloudKit bridge content is not valid base64: {err}"
-            ))
-        })
+        let meta = self.perform(&BridgeRequest::ReadBegin { path })?;
+        let size = meta.size.unwrap_or(0).max(0);
+        if !meta.chunked.unwrap_or(false) && size <= ICLOUD_INLINE_LIMIT as i64 {
+            let response = self.perform(&BridgeRequest::Read { path })?;
+            return response.content(path);
+        }
+        // A part-stored or oversized file arrives in bounded windows: the host
+        // never holds the whole CloudKit payload in one bridge reply.
+        let count = meta.count.unwrap_or(0);
+        if count <= 0 {
+            return Err(KdError::internal(format!(
+                "{path}: CloudKit reports {size} bytes but no parts"
+            )));
+        }
+        let chunk_size = meta
+            .chunk_size
+            .filter(|size| *size > 0)
+            .unwrap_or(ICLOUD_CHUNK_SIZE as i64);
+        let mut bytes = Vec::new();
+        for part in 0..count {
+            let response = self.perform(&BridgeRequest::ReadPart { path, part })?;
+            let data = response.content(path)?;
+            if data.len() as i64 > chunk_size {
+                return Err(KdError::internal(format!(
+                    "{path}: part {part} exceeds the reported {chunk_size}-byte chunk size"
+                )));
+            }
+            bytes.extend_from_slice(&data);
+        }
+        if bytes.len() as i64 != size {
+            return Err(KdError::internal(format!(
+                "{path}: assembled {} of {size} bytes",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
     }
 
     fn write(&self, path: &str, bytes: &[u8], expect: Option<&str>) -> Result<Option<String>> {
+        // CloudKit refuses an inline body above 16 MiB, so a normal write of a
+        // large file rides the same resumable part protocol the explicit chunk
+        // API uses. The retry of a failed write starts a fresh session; parts
+        // name themselves by index, so a replay overwrites instead of duplicating.
+        if bytes.len() as u64 > ICLOUD_INLINE_LIMIT {
+            let session = self.begin_chunked(path, bytes.len() as u64, expect)?;
+            for part in 0..session.total_parts {
+                let (start, end) = chunk_range(&session, part)?;
+                if let Err(err) =
+                    self.write_chunk(&session, part, &bytes[start as usize..end as usize])
+                {
+                    let _ = self.abort_chunked(&session);
+                    return Err(err);
+                }
+            }
+            return self.finish_chunked(&session, expect);
+        }
         let data = BASE64.encode(bytes);
         let response = self.perform(&BridgeRequest::Write {
             path,
@@ -244,6 +397,71 @@ impl Connector for ICloudConnector {
             expect,
         })?;
         Ok(response.marker.filter(|marker| !marker.trim().is_empty()))
+    }
+
+    /// Opens a CloudKit upload session. The bridge validates the geometry and
+    /// mints the session token every part replays (plan §9.2 R-05).
+    fn begin_chunked(&self, path: &str, total: u64, expect: Option<&str>) -> Result<ChunkSession> {
+        let mut session = chunk_plan(path, total, self.chunk_size)?;
+        let response = self.perform(&BridgeRequest::WriteBegin {
+            path,
+            total,
+            count: session.total_parts,
+            chunk_size: session.chunk_size,
+            expect,
+        })?;
+        session.session_ref = response
+            .session
+            .filter(|token| !token.trim().is_empty())
+            .ok_or_else(|| KdError::internal("CloudKit bridge opened no upload session"))?;
+        Ok(session)
+    }
+
+    fn write_chunk(&self, session: &ChunkSession, part: i64, bytes: &[u8]) -> Result<()> {
+        let (start, end) = chunk_range(session, part)?;
+        if bytes.len() as u64 != end - start {
+            return Err(KdError::invalid(format!(
+                "{}: part {part} expected {} bytes, got {}",
+                session.path,
+                end - start,
+                bytes.len()
+            )));
+        }
+        let data = BASE64.encode(bytes);
+        self.perform(&BridgeRequest::WritePart {
+            path: &session.path,
+            session: &session.session_ref,
+            part,
+            data: &data,
+        })?;
+        Ok(())
+    }
+
+    fn finish_chunked(
+        &self,
+        session: &ChunkSession,
+        expect: Option<&str>,
+    ) -> Result<Option<String>> {
+        let response = self.perform(&BridgeRequest::WriteCommit {
+            path: &session.path,
+            session: &session.session_ref,
+            count: session.total_parts,
+            total: session.total_size as u64,
+            chunk_size: session.chunk_size,
+            expect,
+        })?;
+        Ok(response.marker.filter(|marker| !marker.trim().is_empty()))
+    }
+
+    fn abort_chunked(&self, session: &ChunkSession) -> Result<()> {
+        if session.session_ref.trim().is_empty() {
+            return Ok(());
+        }
+        self.perform(&BridgeRequest::WriteAbort {
+            path: &session.path,
+            session: &session.session_ref,
+        })?;
+        Ok(())
     }
 
     /// Deleting a record that is already gone is a success, whatever `expect`
@@ -468,6 +686,64 @@ mod tests {
                 .unwrap_err()
                 .code,
             KdCode::Stale
+        );
+    }
+
+    #[test]
+    fn chunked_begin_and_parts_carry_the_bridge_session() {
+        let begin = Stub::ok(r#"{"ok":true,"session":"s-1"}"#);
+        let session = connector(&begin)
+            .begin_chunked("big/a.bin", 10, Some("ct1"))
+            .unwrap();
+        assert_eq!(session.session_ref, "s-1");
+        assert_eq!(
+            begin.requests(),
+            vec![
+                r#"{"op":"writeBegin","path":"big/a.bin","total":10,"count":1,"chunkSize":16777216,"expect":"ct1"}"#
+                    .to_string()
+            ]
+        );
+
+        let part = Stub::ok(r#"{"ok":true}"#);
+        connector(&part)
+            .write_chunk(&session, 0, b"0123456789")
+            .unwrap();
+        assert_eq!(
+            part.requests(),
+            vec![
+                r#"{"op":"writePart","path":"big/a.bin","session":"s-1","part":0,"data":"MDEyMzQ1Njc4OQ=="}"#
+                    .to_string()
+            ]
+        );
+
+        let commit = Stub::ok(r#"{"ok":true,"marker":"ct9"}"#);
+        let marker = connector(&commit).finish_chunked(&session, None).unwrap();
+        assert_eq!(marker.as_deref(), Some("ct9"));
+        assert_eq!(
+            commit.requests(),
+            vec![
+                r#"{"op":"writeCommit","path":"big/a.bin","session":"s-1","count":1,"total":10,"chunkSize":16777216}"#
+                    .to_string()
+            ]
+        );
+
+        let abort = Stub::ok(r#"{"ok":true}"#);
+        connector(&abort).abort_chunked(&session).unwrap();
+        assert_eq!(
+            abort.requests(),
+            vec![r#"{"op":"writeAbort","path":"big/a.bin","session":"s-1"}"#.to_string()]
+        );
+    }
+
+    #[test]
+    fn chunked_begin_without_a_session_token_is_an_internal_error() {
+        let stub = Stub::ok(r#"{"ok":true}"#);
+        assert_eq!(
+            connector(&stub)
+                .begin_chunked("a.bin", 5, None)
+                .unwrap_err()
+                .code,
+            KdCode::Internal
         );
     }
 
