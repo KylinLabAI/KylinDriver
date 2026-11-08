@@ -5,7 +5,7 @@
 //! this PKCE core; Google Drive and OneDrive are implemented in this module and
 //! HUAWEI Drive in [`crate::connector::huawei`].
 
-use crate::connector::{Connector, KindInfo};
+use crate::connector::{chunk_plan, chunk_range, content_range, Connector, KindInfo};
 use crate::cred::OAuthCredential;
 use crate::error::{KdError, Result};
 use crate::model::{now_ms, ChunkSession, Page, ProbeInfo, RemoteEntry};
@@ -14,11 +14,17 @@ use base64::Engine;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use rand::RngCore;
 use reqwest::blocking::Client;
+use reqwest::header::{CONTENT_TYPE, LOCATION};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use url::Url;
+
+/// Google resumable chunks must be a multiple of 256 KiB (last part exempt).
+const GOOGLE_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+/// Graph upload-session chunks must be a multiple of 320 KiB (last part exempt).
+const ONEDRIVE_CHUNK_SIZE: u64 = 10 * 1024 * 1024;
 
 /// Segments of a OneDrive addressable path are encoded with this set: keep
 /// unreserved chars plus `- _ . ~` (and the `:/` `:` delimiters are added
@@ -297,6 +303,9 @@ struct DriveFile {
     version: Option<String>,
     #[serde(default)]
     size: Option<String>,
+    /// Drive's HTTP entity tag, used for conditional `If-Match` requests.
+    #[serde(default)]
+    etag: Option<String>,
 }
 
 impl DriveFile {
@@ -393,7 +402,10 @@ impl GoogleDriveConnector {
         let response = self
             .auth(self.client.get(format!("{}/files", self.api_base)).query(&[
                 ("q", query.as_str()),
-                ("fields", "files(id,name,mimeType,md5Checksum,version,size)"),
+                (
+                    "fields",
+                    "files(id,name,mimeType,md5Checksum,version,size,etag)",
+                ),
             ]))
             .send()?;
         let status = response.status();
@@ -414,6 +426,7 @@ impl GoogleDriveConnector {
                 md5: None,
                 version: None,
                 size: None,
+                etag: None,
             }));
         }
         let mut parent = "root".to_string();
@@ -676,11 +689,154 @@ impl Connector for GoogleDriveConnector {
         Ok(())
     }
 
-    fn begin_chunked(&self, path: &str, total: u64) -> Result<ChunkSession> {
-        let _ = (path, total);
-        Err(KdError::unsupported(
-            "resumable Google Drive uploads are scheduled for TASK-207",
-        ))
+    /// Opens a Drive resumable-upload session (`uploadType=resumable`). The
+    /// `Location` header is the session URI replayed by every `write_chunk`.
+    fn begin_chunked(&self, path: &str, total: u64, expect: Option<&str>) -> Result<ChunkSession> {
+        let parent_path = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if name.is_empty() {
+            return Err(KdError::invalid("Google Drive path has no file name"));
+        }
+        let parent = self
+            .resolve(parent_path, true)?
+            .ok_or_else(|| KdError::not_found("parent folder could not be resolved"))?;
+        let existing = self.find_child(&parent.id, name)?;
+        if let Some(expected) = expect {
+            // The caller expected a specific remote version; an absent or
+            // different file means a peer already changed it.
+            match &existing {
+                Some(file) if file.marker().as_deref() == Some(expected) => {}
+                Some(_) => return Err(KdError::stale(format!("{path}: remote changed"))),
+                None => {
+                    return Err(KdError::stale(format!(
+                        "{path}: expected remote marker {expected} but the file is missing"
+                    )))
+                }
+            }
+        }
+        let mut session = chunk_plan(path, total, GOOGLE_CHUNK_SIZE)?;
+
+        let body = match &existing {
+            Some(_) => serde_json::json!({ "name": name }),
+            None => serde_json::json!({ "name": name, "parents": [parent.id] }),
+        };
+        let request = match &existing {
+            Some(file) => {
+                let request = self.client.patch(format!(
+                    "{}/files/{}?uploadType=resumable",
+                    self.upload_base, file.id
+                ));
+                // Drive's If-Match takes the entity tag, not the SDK's composite
+                // md5:version marker.
+                match file.etag.as_deref() {
+                    Some(etag) => request.header("If-Match", etag),
+                    None => request,
+                }
+            }
+            None => self
+                .client
+                .post(format!("{}/files?uploadType=resumable", self.upload_base)),
+        };
+        let response = self
+            .auth(
+                request
+                    .header("X-Upload-Content-Type", "application/octet-stream")
+                    .header("X-Upload-Content-Length", total.to_string())
+                    .header(CONTENT_TYPE, "application/json; charset=UTF-8")
+                    .json(&body),
+            )
+            .send()?;
+        let status = response.status();
+        if status == StatusCode::PRECONDITION_FAILED {
+            return Err(KdError::stale(format!("{path}: remote changed")));
+        }
+        if !status.is_success() {
+            return Err(self.map_error(status, "files.create(resumable)"));
+        }
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                KdError::network("Google Drive did not return a resumable session URL")
+            })?;
+        session.session_ref = location;
+        Ok(session)
+    }
+
+    fn write_chunk(&self, session: &ChunkSession, part: i64, bytes: &[u8]) -> Result<()> {
+        let (start, end) = chunk_range(session, part)?;
+        if bytes.len() as u64 != end - start {
+            return Err(KdError::invalid(format!(
+                "{}: part {part} expected {} bytes, got {}",
+                session.path,
+                end - start,
+                bytes.len()
+            )));
+        }
+        let response = self
+            .client
+            .put(&session.session_ref)
+            .bearer_auth(&self.access_token)
+            .header(
+                "Content-Range",
+                content_range(start, end, session.total_size as u64),
+            )
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(bytes.to_vec())
+            .send()?;
+        let status = response.status();
+        // 308 Resume Incomplete means the part landed but the object is not
+        // committed yet; 200/201 means this was the final part.
+        if status.is_success() || status.as_u16() == 308 {
+            return Ok(());
+        }
+        if status == StatusCode::NOT_FOUND || status.as_u16() == 410 {
+            return Err(KdError::network(
+                "Google Drive resumable session expired; restart the upload",
+            ));
+        }
+        Err(self.map_error(status, "files.update(resumable)"))
+    }
+
+    fn finish_chunked(
+        &self,
+        session: &ChunkSession,
+        expect: Option<&str>,
+    ) -> Result<Option<String>> {
+        let file = self.resolve(&session.path, false)?.ok_or_else(|| {
+            KdError::network(format!(
+                "{}: resumable upload finished but Drive does not expose the file yet",
+                session.path
+            ))
+        })?;
+        if let Some(size) = file.size.as_deref().and_then(|s| s.parse::<u64>().ok()) {
+            if size != session.total_size as u64 {
+                return Err(KdError::network(format!(
+                    "{}: Drive reports {size} of {} bytes",
+                    session.path, session.total_size
+                )));
+            }
+        }
+        if let (Some(expected), Some(actual)) = (expect, file.marker()) {
+            if expected != actual {
+                return Err(KdError::stale(format!("{}: remote changed", session.path)));
+            }
+        }
+        Ok(file.marker())
+    }
+
+    fn abort_chunked(&self, session: &ChunkSession) -> Result<()> {
+        if session.session_ref.is_empty() {
+            return Ok(());
+        }
+        let _ = self
+            .client
+            .delete(&session.session_ref)
+            .bearer_auth(&self.access_token)
+            .send();
+        Ok(())
     }
 }
 
@@ -986,6 +1142,154 @@ impl Connector for OneDriveConnector {
         }
         Ok(())
     }
+
+    /// Opens a Graph upload session so large files can be sent in 320 KiB
+    /// multiples and resumed after a transport failure.
+    fn begin_chunked(&self, path: &str, total: u64, expect: Option<&str>) -> Result<ChunkSession> {
+        if path.rsplit('/').next().unwrap_or(path).is_empty() {
+            return Err(KdError::invalid("OneDrive path has no file name"));
+        }
+        if let Some(expected) = expect {
+            // createUploadSession has no If-Match, so check the current version
+            // before opening a session that would otherwise replace it blindly.
+            let response = self
+                .auth(
+                    self.client
+                        .get(format!("{}/me/drive/{}", self.base, self.item_path(path)?)),
+                )
+                .send()?;
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND {
+                return Err(KdError::stale(format!(
+                    "{path}: expected remote marker {expected} but the file is missing"
+                )));
+            }
+            if !status.is_success() {
+                return Err(self.map_error(status, "item.get(pre-upload)"));
+            }
+            let item: OdItem = response.json()?;
+            if item.marker().as_deref() != Some(expected) {
+                return Err(KdError::stale(format!("{path}: remote changed")));
+            }
+        }
+        let mut session = chunk_plan(path, total, ONEDRIVE_CHUNK_SIZE)?;
+        let body = serde_json::json!({
+            "item": { "@microsoft.graph.conflictBehavior": "replace" }
+        });
+        let response = self
+            .auth(
+                self.client
+                    .post(format!(
+                        "{}/me/drive/{}/createUploadSession",
+                        self.base,
+                        self.item_path(path)?
+                    ))
+                    .header(CONTENT_TYPE, "application/json")
+                    .json(&body),
+            )
+            .send()?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.map_error(status, "item.createUploadSession"));
+        }
+        let reply: UploadSession = response.json()?;
+        if reply.upload_url.trim().is_empty() {
+            return Err(KdError::network(
+                "OneDrive did not return an upload session URL",
+            ));
+        }
+        session.session_ref = reply.upload_url;
+        Ok(session)
+    }
+
+    fn write_chunk(&self, session: &ChunkSession, part: i64, bytes: &[u8]) -> Result<()> {
+        let (start, end) = chunk_range(session, part)?;
+        if bytes.len() as u64 != end - start {
+            return Err(KdError::invalid(format!(
+                "{}: part {part} expected {} bytes, got {}",
+                session.path,
+                end - start,
+                bytes.len()
+            )));
+        }
+        let response = self
+            .client
+            .put(&session.session_ref)
+            .header(
+                "Content-Range",
+                content_range(start, end, session.total_size as u64),
+            )
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(bytes.to_vec())
+            .send()?;
+        let status = response.status();
+        // 202 Accepted means the range landed and more parts are expected.
+        if status == StatusCode::OK
+            || status == StatusCode::CREATED
+            || status == StatusCode::ACCEPTED
+        {
+            return Ok(());
+        }
+        if status == StatusCode::NOT_FOUND || status.as_u16() == 410 {
+            return Err(KdError::network(
+                "OneDrive upload session expired; restart the upload",
+            ));
+        }
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            // Graph refused the range because the session already holds it; the
+            // caller must open a fresh session (`upload_chunked(restart = true)`).
+            return Err(KdError::network(
+                "OneDrive rejected the chunk range; restart the upload",
+            ));
+        }
+        Err(self.map_error(status, "item.put(range)"))
+    }
+
+    fn finish_chunked(
+        &self,
+        session: &ChunkSession,
+        expect: Option<&str>,
+    ) -> Result<Option<String>> {
+        let response = self
+            .auth(self.client.get(format!(
+                "{}/me/drive/{}",
+                self.base,
+                self.item_path(&session.path)?
+            )))
+            .send()?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.map_error(status, "item.get(after upload)"));
+        }
+        let item: OdItem = response.json()?;
+        let size = item.size.unwrap_or(-1);
+        if size >= 0 && size as u64 != session.total_size as u64 {
+            return Err(KdError::network(format!(
+                "{}: OneDrive reports {size} of {} bytes",
+                session.path, session.total_size
+            )));
+        }
+        if let (Some(expected), Some(actual)) = (expect, item.marker()) {
+            if expected != actual {
+                return Err(KdError::stale(format!("{}: remote changed", session.path)));
+            }
+        }
+        Ok(item.marker())
+    }
+
+    fn abort_chunked(&self, session: &ChunkSession) -> Result<()> {
+        if session.session_ref.is_empty() {
+            return Ok(());
+        }
+        let _ = self.client.delete(&session.session_ref).send();
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadSession {
+    #[serde(rename = "uploadUrl")]
+    upload_url: String,
 }
 
 #[cfg(test)]

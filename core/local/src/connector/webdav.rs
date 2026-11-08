@@ -2,11 +2,14 @@
 //!
 //! Supported: PROPFIND Depth 1 list, GET/PUT/DELETE, MKCOL parent creation,
 //! HEAD marker refresh, Basic **and Digest** auth over TLS, `If-Match`
-//! optimistic writes. Digest (RFC 7616) covers `MD5` / `SHA-256` with `qop=auth`
+//! optimistic writes, and resumable uploads staged under `.kylindriver-staging/`.
+//! Digest (RFC 7616) covers `MD5` / `SHA-256` with `qop=auth`
 //! or no `qop`; an `*-sess` algorithm or `qop=auth-int` is reported as
 //! `KD_E_UNSUPPORTED` instead of silently sending a Basic header.
 
-use crate::connector::Connector;
+use crate::connector::{
+    chunk_plan, chunk_range, is_staging_path, staged_part_path, ChunkSession, Connector,
+};
 use crate::error::{KdCode, KdError, Result};
 use crate::model::{now_ms, Page, ProbeInfo, RemoteEntry};
 use percent_encoding::percent_decode_str;
@@ -16,6 +19,10 @@ use reqwest::{Method, StatusCode};
 use std::sync::Mutex;
 use std::time::Duration;
 use url::Url;
+
+/// WebDAV has no standard resumable-session protocol, so chunked uploads stage
+/// each part as a sibling resource and commit with one final PUT.
+const WEBDAV_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:">
@@ -345,6 +352,10 @@ impl WebDavConnector {
             if rel.is_empty() || rel == self_rel {
                 continue;
             }
+            // The staging tree is internal bookkeeping; hide it from callers.
+            if is_staging_path(&rel) {
+                continue;
+            }
             entries.push(RemoteEntry {
                 path: rel,
                 marker: dav.etag,
@@ -468,6 +479,118 @@ impl Connector for WebDavConnector {
         }
         if !status.is_success() {
             return Err(self.map_response_error(&response, "DELETE"));
+        }
+        Ok(())
+    }
+
+    fn begin_chunked(&self, path: &str, total: u64, _expect: Option<&str>) -> Result<ChunkSession> {
+        self.ensure_parents(path)?;
+        let mut session = chunk_plan(path, total, WEBDAV_CHUNK_SIZE)?;
+        // Staged parts are addressed by path; no server-side session id exists.
+        session.session_ref = format!("staged:{}", session.total_parts);
+        Ok(session)
+    }
+
+    fn write_chunk(&self, session: &ChunkSession, part: i64, bytes: &[u8]) -> Result<()> {
+        let (start, end) = chunk_range(session, part)?;
+        if bytes.len() as u64 != end - start {
+            return Err(KdError::invalid(format!(
+                "{}.kdpart{part}: expected {} bytes, got {}",
+                session.path,
+                end - start,
+                bytes.len()
+            )));
+        }
+        let part_path = staged_part_path(&session.path, part);
+        self.ensure_parents(&part_path)?;
+        let url = self.url_for(&part_path)?;
+        let response = self.send(
+            Method::PUT,
+            url,
+            Some(bytes),
+            &[("Content-Type", "application/octet-stream")],
+        )?;
+        if !response.status().is_success() {
+            return Err(self.map_response_error(&response, "PUT chunk"));
+        }
+        Ok(())
+    }
+
+    fn finish_chunked(
+        &self,
+        session: &ChunkSession,
+        expect: Option<&str>,
+    ) -> Result<Option<String>> {
+        // Assemble the staged siblings and commit with one conditional PUT.
+        // Parts stay in place until the commit succeeds, so a failed commit is
+        // resumable instead of losing uploaded bytes.
+        let mut assembled = Vec::with_capacity(session.total_size as usize);
+        for part in 0..session.total_parts {
+            let (start, end) = chunk_range(session, part)?;
+            let part_path = staged_part_path(&session.path, part);
+            let bytes = match self.read(&part_path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.code == KdCode::NotFound => {
+                    // A crash between the commit and the manifest update leaves
+                    // the target already written but its staging parts gone.
+                    // Treat a byte-complete target as a successful commit instead
+                    // of failing forever on every retry.
+                    if let Ok(written) = self.read(&session.path) {
+                        if written.len() as u64 == session.total_size as u64 {
+                            let (marker, _) =
+                                self.head_marker(&session.path).unwrap_or((None, None));
+                            return Ok(marker);
+                        }
+                    }
+                    return Err(KdError::network(format!(
+                        "{}: missing staged part {part}; resume the upload",
+                        session.path
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
+            if bytes.len() as u64 != end - start {
+                return Err(KdError::network(format!(
+                    "{}: staged part {part} has {} of {} bytes",
+                    session.path,
+                    bytes.len(),
+                    end - start
+                )));
+            }
+            assembled.extend_from_slice(&bytes);
+        }
+        if assembled.len() as u64 != session.total_size as u64 {
+            return Err(KdError::network(format!(
+                "{}: assembled {} of {} bytes",
+                session.path,
+                assembled.len(),
+                session.total_size
+            )));
+        }
+        let marker = match self.write(&session.path, &assembled, expect) {
+            Ok(marker) => marker,
+            Err(err) if err.code == KdCode::Stale => {
+                // A crash after a successful commit but before the manifest was
+                // cleared replays this finish with the pre-commit marker. If the
+                // target already holds exactly the bytes we assembled, the commit
+                // is ours; otherwise this is a real conflict.
+                if let Ok(written) = self.read(&session.path) {
+                    if written == assembled {
+                        let (marker, _) = self.head_marker(&session.path).unwrap_or((None, None));
+                        return Ok(marker);
+                    }
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        self.abort_chunked(session)?;
+        Ok(marker)
+    }
+
+    fn abort_chunked(&self, session: &ChunkSession) -> Result<()> {
+        for part in 0..session.total_parts {
+            let _ = self.delete(&staged_part_path(&session.path, part), None);
         }
         Ok(())
     }

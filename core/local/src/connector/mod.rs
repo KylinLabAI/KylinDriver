@@ -32,11 +32,119 @@ pub trait Connector: Send + Sync {
 
     fn delete(&self, path: &str, expect: Option<&str>) -> Result<()>;
 
-    fn begin_chunked(&self, _path: &str, _total: u64) -> Result<ChunkSession> {
+    /// Open a resumable upload session for `total` bytes (plan §9.4 R-14).
+    /// The session is persisted by the caller, so a later process can resume
+    /// with `write_chunk` from the part it had reached.
+    ///
+    /// `expect` is the last known remote marker. Providers that can express a
+    /// conditional session refuse to open one when the remote object changed
+    /// (Google Drive `If-Match` on resumable initiation; OneDrive pre-checks the
+    /// item). Providers without a conditional session (WebDAV, Drive Kit)
+    /// ignore it here and apply it as `If-Match` on the final commit of
+    /// `finish_chunked`.
+    fn begin_chunked(
+        &self,
+        _path: &str,
+        _total: u64,
+        _expect: Option<&str>,
+    ) -> Result<ChunkSession> {
         Err(KdError::unsupported(
             "chunked upload is not implemented by this connector",
         ))
     }
+
+    /// Upload one zero-based part of `session`. Idempotent per part: replaying a
+    /// part that already landed must not corrupt the object.
+    fn write_chunk(&self, _session: &ChunkSession, _part: i64, _bytes: &[u8]) -> Result<()> {
+        Err(KdError::unsupported(
+            "chunked upload is not implemented by this connector",
+        ))
+    }
+
+    /// Commit the session. Returns the new remote marker when the provider
+    /// supplies one.
+    ///
+    /// `expect` is re-applied at commit time: WebDAV and Drive Kit send it as
+    /// `If-Match` on the final write, while Google Drive and OneDrive compare it
+    /// against the committed object because their session protocol cannot carry a
+    /// conditional header.
+    fn finish_chunked(
+        &self,
+        _session: &ChunkSession,
+        _expect: Option<&str>,
+    ) -> Result<Option<String>> {
+        Err(KdError::unsupported(
+            "chunked upload is not implemented by this connector",
+        ))
+    }
+
+    /// Drop the session and any staged parts. Best effort: never masks the
+    /// original error.
+    fn abort_chunked(&self, _session: &ChunkSession) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Part geometry for one zero-based part: `[start, end)` in bytes.
+pub fn chunk_range(session: &ChunkSession, part: i64) -> Result<(u64, u64)> {
+    if session.chunk_size <= 0 || session.total_parts <= 0 || session.total_size <= 0 {
+        return Err(KdError::invalid("chunk session has no parts"));
+    }
+    if part < 0 || part >= session.total_parts {
+        return Err(KdError::invalid(format!(
+            "chunk part {part} is outside 0..{}",
+            session.total_parts
+        )));
+    }
+    let start = part as u64 * session.chunk_size as u64;
+    let end = ((part + 1) as u64 * session.chunk_size as u64).min(session.total_size as u64);
+    Ok((start, end))
+}
+
+/// Plan a session for `total` bytes using the provider's preferred part size.
+/// `session_ref` is filled in by the provider.
+pub fn chunk_plan(path: &str, total: u64, chunk_size: u64) -> Result<ChunkSession> {
+    if total == 0 {
+        return Err(KdError::invalid("chunked upload requires a non-empty body"));
+    }
+    if chunk_size == 0 {
+        return Err(KdError::internal("chunk size must be positive"));
+    }
+    let total_parts = total.div_ceil(chunk_size);
+    Ok(ChunkSession {
+        path: path.to_string(),
+        session_ref: String::new(),
+        chunk_size: chunk_size as i64,
+        total_parts: total_parts as i64,
+        total_size: total as i64,
+    })
+}
+
+/// `Content-Range: bytes <start>-<end>/<total>` for one part (end inclusive),
+/// shared by the providers that speak HTTP range chunks.
+pub fn content_range(start: u64, end_exclusive: u64, total: u64) -> String {
+    let end_inclusive = end_exclusive.saturating_sub(1);
+    format!("bytes {start}-{end_inclusive}/{total}")
+}
+
+/// Hidden sibling tree for staged parts. Keeping every stage under one
+/// dedicated directory means user files can never be mistaken for a part, and
+/// listings can hide the tree wholesale.
+pub const STAGING_PREFIX: &str = ".kylindriver-staging/";
+
+/// Address of a staged part object for providers without a resumable session
+/// protocol (WebDAV, Drive Kit). Parts live under [`STAGING_PREFIX`] and the
+/// final commit is one atomic write of the reassembled object.
+pub fn staged_part_path(path: &str, part: i64) -> String {
+    format!(
+        "{STAGING_PREFIX}{}.kdpart{part}",
+        path.trim_start_matches('/')
+    )
+}
+
+/// True for any path inside the hidden staging tree, which listings must omit.
+pub fn is_staging_path(path: &str) -> bool {
+    path.trim_start_matches('/').starts_with(STAGING_PREFIX)
 }
 
 /// Compile-time provider registry. The chooser reads this list; unavailable
@@ -219,5 +327,45 @@ mod tests {
             require_kind("dropbox").unwrap_err().code,
             crate::error::KdCode::InvalidArg
         );
+    }
+
+    #[test]
+    fn chunk_plan_splits_into_whole_parts() {
+        let session = chunk_plan("a/b.bin", 25, 10).unwrap();
+        assert_eq!(session.total_parts, 3);
+        assert_eq!(session.total_size, 25);
+        assert_eq!(chunk_range(&session, 0).unwrap(), (0, 10));
+        assert_eq!(chunk_range(&session, 1).unwrap(), (10, 20));
+        assert_eq!(chunk_range(&session, 2).unwrap(), (20, 25));
+        assert_eq!(
+            chunk_range(&session, 3).unwrap_err().code,
+            crate::error::KdCode::InvalidArg
+        );
+        assert_eq!(
+            chunk_range(&session, -1).unwrap_err().code,
+            crate::error::KdCode::InvalidArg
+        );
+        assert_eq!(
+            chunk_plan("empty", 0, 10).unwrap_err().code,
+            crate::error::KdCode::InvalidArg
+        );
+    }
+
+    #[test]
+    fn content_range_is_inclusive() {
+        assert_eq!(content_range(0, 10, 25), "bytes 0-9/25");
+        assert_eq!(content_range(20, 25, 25), "bytes 20-24/25");
+    }
+
+    #[test]
+    fn staged_parts_live_in_one_hidden_tree() {
+        assert_eq!(
+            staged_part_path("docs/report.pdf", 7),
+            ".kylindriver-staging/docs/report.pdf.kdpart7"
+        );
+        assert!(is_staging_path(
+            ".kylindriver-staging/docs/report.pdf.kdpart7"
+        ));
+        assert!(!is_staging_path("docs/report.pdf"));
     }
 }

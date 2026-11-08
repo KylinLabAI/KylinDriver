@@ -6,7 +6,7 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use kylindriver::connector::icloud::CloudKitTransport;
-use kylindriver::connector::Connector;
+use kylindriver::connector::{chunk_plan, chunk_range, Connector};
 use kylindriver::error::{KdError, Result};
 use kylindriver::model::{now_ms, ChunkSession, Page, ProbeInfo, RemoteEntry};
 use md5::{Digest as _, Md5};
@@ -1213,6 +1213,10 @@ pub struct MemoryConnector {
     pub writes: Arc<AtomicUsize>,
     pub reads: Arc<AtomicUsize>,
     pub marker_seq: Arc<AtomicUsize>,
+    /// Uncommitted chunk parts keyed by `<session_ref>#<part>`.
+    pub chunks: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    /// Every `write_chunk` call, so tests can prove a resume skips landed parts.
+    pub chunk_writes: Arc<Mutex<Vec<(String, i64)>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1229,6 +1233,8 @@ impl MemoryConnector {
             writes: Arc::new(AtomicUsize::new(0)),
             reads: Arc::new(AtomicUsize::new(0)),
             marker_seq: Arc::new(AtomicUsize::new(0)),
+            chunks: Arc::new(Mutex::new(HashMap::new())),
+            chunk_writes: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -1348,8 +1354,51 @@ impl Connector for MemoryConnector {
         Ok(())
     }
 
-    fn begin_chunked(&self, _path: &str, _total: u64) -> Result<ChunkSession> {
-        Err(KdError::unsupported("test connector has no chunked upload"))
+    fn begin_chunked(&self, path: &str, total: u64, _expect: Option<&str>) -> Result<ChunkSession> {
+        self.chunks
+            .lock()
+            .unwrap()
+            .retain(|key, _| !key.starts_with(&format!("mem:{path}#")));
+        let mut session = chunk_plan(path, total, 4)?;
+        session.session_ref = format!("mem:{path}");
+        Ok(session)
+    }
+
+    fn write_chunk(&self, session: &ChunkSession, part: i64, bytes: &[u8]) -> Result<()> {
+        chunk_range(session, part)?;
+        let key = format!("{}#{}", session.session_ref, part);
+        self.chunk_writes
+            .lock()
+            .unwrap()
+            .push((session.path.clone(), part));
+        self.chunks.lock().unwrap().insert(key, bytes.to_vec());
+        Ok(())
+    }
+
+    fn finish_chunked(
+        &self,
+        session: &ChunkSession,
+        _expect: Option<&str>,
+    ) -> Result<Option<String>> {
+        let mut assembled = Vec::new();
+        for part in 0..session.total_parts {
+            let key = format!("{}#{}", session.session_ref, part);
+            let bytes = self
+                .chunks
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| KdError::network(format!("missing chunk part {part}")))?;
+            assembled.extend_from_slice(&bytes);
+        }
+        self.chunks
+            .lock()
+            .unwrap()
+            .retain(|key, _| !key.starts_with(&format!("{}#", session.session_ref)));
+        let marker = self.store(&session.path, &assembled);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(marker))
     }
 }
 

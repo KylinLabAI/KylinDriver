@@ -19,8 +19,8 @@ use kylindriver::error::{KdCode, KdError, KD_E_BUFFER_TOO_SMALL, KD_E_INVALID_AR
 use kylindriver::logger::NullLogger;
 use kylindriver::meta::{MetaStore, SqliteStore};
 use kylindriver::model::{
-    now_ms, ChunkSession, Lww, Page, ProbeInfo, ProviderConfig, QueueItem, Record, RemoteEntry,
-    StatusKind, Winner, OP_PUT, STATE_CLEAN,
+    now_ms, ChunkManifest, ChunkSession, Lww, Page, ProbeInfo, ProviderConfig, QueueItem, Record,
+    RemoteEntry, StatusKind, Winner, OP_PUT, STATE_CLEAN,
 };
 use kylindriver::sync::{CollectingSink, StatusHub, SyncEngine, SyncPolicy};
 use std::ffi::CString;
@@ -841,7 +841,12 @@ impl Connector for HostileConnector {
         Ok(())
     }
 
-    fn begin_chunked(&self, _path: &str, _total: u64) -> kylindriver::error::Result<ChunkSession> {
+    fn begin_chunked(
+        &self,
+        _path: &str,
+        _total: u64,
+        _expect: Option<&str>,
+    ) -> kylindriver::error::Result<ChunkSession> {
         Err(KdError::unsupported("test connector has no chunked upload"))
     }
 }
@@ -1080,11 +1085,10 @@ fn huawei_drive_five_ops_against_fake_drive_kit() {
         KdCode::NotFound
     );
 
-    // Chunked uploads are not implemented yet, not silently faked here.
-    assert_eq!(
-        connector.begin_chunked("a.txt", 10).unwrap_err().code,
-        KdCode::Unsupported
-    );
+    // Chunked uploads stage sibling part objects and commit with one final write.
+    let session = connector.begin_chunked("a.txt", 10, None).unwrap();
+    assert_eq!(session.total_parts, 1);
+    assert_eq!(session.session_ref, "staged:1");
 
     let auth = kit.state.lock().unwrap().auth_headers.clone();
     assert!(!auth.is_empty(), "connector must send the access token");
@@ -1409,4 +1413,106 @@ fn icloud_linked_bridge_answers_with_a_typed_verdict() {
         ICloudConnector::new().read("a.txt").unwrap_err().code,
         KdCode::ProviderUnavailable
     );
+}
+
+#[test]
+fn chunked_upload_commits_and_clears_the_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+    let provider = "p-chunk";
+    add_provider(&client, provider, "webdav");
+    let connector = MemoryConnector::new();
+    client
+        .sync_engine()
+        .register_connector(provider, Arc::new(connector.clone()));
+
+    let data = b"0123456789abcdef"; // four parts of four bytes
+    let marker = client
+        .upload_chunked(provider, "big/blob.bin", data, false)
+        .unwrap();
+    assert!(marker.is_some());
+    assert_eq!(connector.bytes_of("big/blob.bin").unwrap(), data);
+
+    let parts: Vec<i64> = connector
+        .chunk_writes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, part)| *part)
+        .collect();
+    assert_eq!(parts, [0, 1, 2, 3]);
+
+    let manifest = client
+        .meta()
+        .chunk_get(provider, "big/blob.bin")
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest.cursor, manifest.total_parts);
+    assert!(
+        manifest.session_ref.is_none(),
+        "a committed session must not be replayed"
+    );
+}
+
+#[test]
+fn chunked_upload_resumes_from_the_persisted_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+    let provider = "p-chunk-resume";
+    add_provider(&client, provider, "webdav");
+    let connector = MemoryConnector::new();
+    client
+        .sync_engine()
+        .register_connector(provider, Arc::new(connector.clone()));
+
+    let data = b"0123456789abcdef";
+    // Simulate an interrupted run: two parts landed, the cursor was persisted.
+    let session = connector.begin_chunked("big/blob.bin", 16, None).unwrap();
+    connector.write_chunk(&session, 0, &data[..4]).unwrap();
+    connector.write_chunk(&session, 1, &data[4..8]).unwrap();
+    client
+        .meta()
+        .chunk_set(&ChunkManifest {
+            provider_id: provider.into(),
+            path: "big/blob.bin".into(),
+            total_size: 16,
+            chunk_size: 4,
+            total_parts: 4,
+            cursor: 2,
+            session_ref: Some(session.session_ref.clone()),
+            content_hash: Some(kylindriver::api::content_fingerprint(data)),
+            updated_at: now_ms(),
+        })
+        .unwrap();
+    connector.chunk_writes.lock().unwrap().clear();
+
+    let marker = client
+        .upload_chunked(provider, "big/blob.bin", data, false)
+        .unwrap();
+    assert!(marker.is_some());
+    assert_eq!(connector.bytes_of("big/blob.bin").unwrap(), data);
+    let parts: Vec<i64> = connector
+        .chunk_writes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, part)| *part)
+        .collect();
+    assert_eq!(parts, [2, 3], "landed parts must not be resent");
+}
+
+#[test]
+fn chunked_upload_reports_unsupported_for_a_plain_connector() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+    let provider = "p-chunk-unsupported";
+    add_provider(&client, provider, "webdav");
+    client
+        .sync_engine()
+        .register_connector(provider, Arc::new(UnreachableConnector));
+
+    let err = client
+        .upload_chunked(provider, "a.bin", b"x", false)
+        .unwrap_err();
+    assert_eq!(err.code, KdCode::Unsupported);
 }

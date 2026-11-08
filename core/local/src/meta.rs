@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS chunk_manifests (
   total_parts  INTEGER NOT NULL,
   cursor       INTEGER NOT NULL DEFAULT 0,
   session_ref  TEXT,
+  content_hash TEXT,
   updated_at   INTEGER NOT NULL,
   PRIMARY KEY (provider_id, path)
 ) STRICT;
@@ -230,6 +231,30 @@ impl SqliteStore {
                 return Err(KdError::storage(format!(
                     "database schema v{version} is newer than this SDK (v{SCHEMA_VERSION})"
                 )));
+            }
+            if version < SCHEMA_VERSION {
+                // v1 → v2: resumable upload manifests gained a content fingerprint
+                // so a resume cannot splice a stale cursor onto different bytes.
+                // Keep the whole step idempotent and atomic: a crash between the
+                // column addition and the version bump must not brick the store.
+                let tx = conn.unchecked_transaction()?;
+                let has_column: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('chunk_manifests')
+                     WHERE name = 'content_hash'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if has_column == 0 {
+                    tx.execute(
+                        "ALTER TABLE chunk_manifests ADD COLUMN content_hash TEXT",
+                        [],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+                    params![SCHEMA_VERSION.to_string()],
+                )?;
+                tx.commit()?;
             }
         } else {
             conn.execute(
@@ -462,7 +487,7 @@ impl MetaStore for SqliteStore {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT provider_id, path, total_size, chunk_size, total_parts, cursor,
-                        session_ref, updated_at
+                        session_ref, content_hash, updated_at
                  FROM chunk_manifests WHERE provider_id = ?1 AND path = ?2",
             )?;
             Ok(stmt
@@ -475,7 +500,8 @@ impl MetaStore for SqliteStore {
                         total_parts: row.get(4)?,
                         cursor: row.get(5)?,
                         session_ref: row.get(6)?,
-                        updated_at: row.get(7)?,
+                        content_hash: row.get(7)?,
+                        updated_at: row.get(8)?,
                     })
                 })
                 .optional()?)
@@ -487,14 +513,15 @@ impl MetaStore for SqliteStore {
             conn.execute(
                 "INSERT INTO chunk_manifests
                    (provider_id, path, total_size, chunk_size, total_parts, cursor,
-                    session_ref, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    session_ref, content_hash, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(provider_id, path) DO UPDATE SET
                    total_size = excluded.total_size,
                    chunk_size = excluded.chunk_size,
                    total_parts = excluded.total_parts,
                    cursor = excluded.cursor,
                    session_ref = excluded.session_ref,
+                   content_hash = excluded.content_hash,
                    updated_at = excluded.updated_at",
                 params![
                     m.provider_id,
@@ -504,6 +531,7 @@ impl MetaStore for SqliteStore {
                     m.total_parts,
                     m.cursor,
                     m.session_ref,
+                    m.content_hash,
                     m.updated_at
                 ],
             )?;
@@ -1042,13 +1070,56 @@ mod tests {
         let store = SqliteStore::open_in_memory().unwrap();
         assert_eq!(
             store.get_meta("schema_version").unwrap().as_deref(),
-            Some("1")
+            Some("2")
         );
         assert_eq!(
             store.get_meta("policy_version").unwrap().as_deref(),
             Some("1")
         );
         assert!(store.get_meta("client_id").unwrap().is_some());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn sqlite_migrates_v1_chunk_manifests_to_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kd.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('schema_version', '1');
+                 CREATE TABLE chunk_manifests (
+                   provider_id TEXT NOT NULL,
+                   path        TEXT NOT NULL,
+                   total_size  INTEGER NOT NULL,
+                   chunk_size  INTEGER NOT NULL,
+                   total_parts INTEGER NOT NULL,
+                   cursor      INTEGER NOT NULL DEFAULT 0,
+                   session_ref TEXT,
+                   updated_at  INTEGER NOT NULL,
+                   PRIMARY KEY (provider_id, path));",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(
+            store.get_meta("schema_version").unwrap().as_deref(),
+            Some("2")
+        );
+        let manifest = ChunkManifest {
+            provider_id: "p".into(),
+            path: "a.bin".into(),
+            total_size: 8,
+            chunk_size: 4,
+            total_parts: 2,
+            cursor: 1,
+            session_ref: Some("mem:a.bin".into()),
+            content_hash: Some("fingerprint".into()),
+            updated_at: 7,
+        };
+        store.chunk_set(&manifest).unwrap();
+        assert_eq!(store.chunk_get("p", "a.bin").unwrap().unwrap(), manifest);
     }
 
     #[cfg(feature = "native")]

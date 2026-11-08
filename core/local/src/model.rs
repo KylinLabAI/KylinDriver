@@ -20,7 +20,7 @@ pub const PROVIDER_DISABLED: &str = "disabled";
 pub const OP_PUT: &str = "put";
 pub const OP_DELETE: &str = "delete";
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 pub const POLICY_VERSION: i64 = 1;
 
 /// Unix milliseconds.
@@ -169,6 +169,9 @@ pub struct ChunkManifest {
     pub total_parts: i64,
     pub cursor: i64,
     pub session_ref: Option<String>,
+    /// SHA-256 of the body being uploaded. A resume is only valid for the same
+    /// bytes, so the driver refuses to splice a stale cursor onto new content.
+    pub content_hash: Option<String>,
     pub updated_at: i64,
 }
 
@@ -207,13 +210,16 @@ pub struct ProbeInfo {
     pub detail: String,
 }
 
-/// Handle returned by a chunked-upload begin call.
+/// Handle returned by a chunked-upload begin call and replayed for every part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkSession {
     pub path: String,
+    /// Provider-side handle: a resumable session URL, a file id, or a
+    /// staged-part address. Never a secret.
     pub session_ref: String,
     pub chunk_size: i64,
     pub total_parts: i64,
+    pub total_size: i64,
 }
 
 /// Status event kinds (tech_design.md §3.2).
