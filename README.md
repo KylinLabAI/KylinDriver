@@ -22,9 +22,9 @@ leaves the device, so the storage provider only ever sees ciphertext.
   Drive. Every provider implements the same connector contract.
 - **Client-only OAuth 2.0 PKCE** — no backend is required; the integrating app
   supplies its own vendor credentials and tokens stay in the platform secure
-  store. (Known limit: the OS secure store is unavailable on OHOS in v0.1 —
-  hosts there can opt into an in-memory credential store with
-  `KYLINDRIVER_CRED_STORE=memory` or inject their own `ClientConfig.cred_store`.)
+  store: Keychain, Credential Manager, libsecret, and the HUKS keystore on OHOS.
+  Hosts can still inject their own `ClientConfig.cred_store`, and
+  `KYLINDRIVER_CRED_STORE=memory` keeps tests hermetic.
 - **Local-first and offline-capable** — durable local cache plus an offline
   write queue that flushes on reconnect without dropping writes.
 - **Predictable conflict rule** — Last-Write-Wins with the remote etag/version

@@ -1615,12 +1615,11 @@ static napi_module kylindriver_module = {
 
 extern "C" __attribute__((constructor)) void RegisterKylinDriverModule(void) {
     /*
-     * OHOS has no keyring backend (`core/local/Cargo.toml`), so the core's
-     * `OsCredStore` cannot persist a credential on this platform. The C ABI
-     * chooses the in-memory store only through `KYLINDRIVER_CRED_STORE`, and an
-     * ArkTS app has no process environment to set it in, so the shim seeds it
-     * unless the host already selected a store.
+     * The core selects its credential store itself: the HUKS-backed store on
+     * OHOS (`core/local/src/cred/huks.rs`), the OS keyring everywhere else.
+     * `KYLINDRIVER_CRED_STORE=memory` still overrides both for tests, but the
+     * shim must not seed it: an ArkTS app has no environment to set it in, and
+     * seeding memory would drop every credential when the process exits.
      */
-    setenv("KYLINDRIVER_CRED_STORE", "memory", 0);
     napi_module_register(&kylindriver_module);
 }

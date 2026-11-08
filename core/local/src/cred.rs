@@ -53,21 +53,27 @@ impl CredStore for MemoryCredStore {
     }
 }
 
+/// OHOS keystore-backed credential store: HUKS keys plus ciphertext files.
+#[cfg(all(not(target_arch = "wasm32"), target_env = "ohos"))]
+pub mod huks;
+
 /// OS-backed credential store. Service name is `kylindriver`; the `cred_ref`
 /// column in SQLite is the account name.
-#[cfg(not(target_arch = "wasm32"))]
+///
+/// OHOS has no `keyring` backend and uses `cred::huks::OhosHuksStore` instead.
+#[cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))]
 pub struct OsCredStore {
     service: String,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))]
 impl Default for OsCredStore {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))]
 impl OsCredStore {
     pub fn new() -> OsCredStore {
         OsCredStore {
@@ -87,7 +93,7 @@ impl OsCredStore {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_env = "ohos")))]
 impl CredStore for OsCredStore {
     fn store(&self, key: &str, value: &str) -> Result<()> {
         self.entry(key)?

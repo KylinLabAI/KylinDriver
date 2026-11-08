@@ -113,6 +113,11 @@ table; the short version:
 | `KYLINDRIVER_CORE_VERSION` | `KYLINDRIVER_CORE_VERSION` | `unknown` |
 | `KYLINDRIVER_CRED_STORE` | `KYLINDRIVER_CRED_STORE` | `memory` |
 
+`KYLINDRIVER_CRED_STORE` is a process environment variable that the Rust core
+reads itself, not an app setting an OHOS process can set: the runner only
+records the expected value in the report configuration. On device the core uses
+the HUKS store described above.
+
 Resolution order is `AppStorage` → `kylindriver_e2e` preferences → default.
 Until a settings screen exists, seed the two URLs in
 `EntryAbility.onCreate` (or edit the defaults in `config.ets`):
@@ -128,10 +133,9 @@ selects it. Any other value is treated as an absolute sandbox path to a
 cases, the run fails with a setup error — it never silently falls back to the
 embedded copy.
 
-> The v0.1 core cannot reach an OHOS platform credential store. The shim seeds
-> `KYLINDRIVER_CRED_STORE=memory` when it registers, so credentials stay in
-> process memory; see the wrapper README's "Credential store limit on OHOS".
-> The sample still records the value in its report configuration.
+> Credentials persist through the HUKS store (`core/local/src/cred/huks.rs`) under
+> `<data_dir>/kylindriver/creds/`; see the wrapper README's "Credential store on
+> OHOS". The sample still records the store in its report configuration.
 
 ## Build, sign, install
 
