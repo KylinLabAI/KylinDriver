@@ -1,25 +1,19 @@
-//! OAuth2 PKCE core and the Google Drive connector (tech_design.md §3.5).
+//! Google Drive and OneDrive connectors (tech_design.md §3.5).
 //!
-//! The core is a public OAuth client: no client secret, S256 only, `state`
-//! round-trip, loopback or custom-scheme redirect. Every cloud connector shares
-//! this PKCE core; Google Drive and OneDrive are implemented in this module and
-//! HUAWEI Drive in [`crate::connector::huawei`].
+//! The OAuth 2.0 PKCE core these connectors share with HUAWEI Drive lives in
+//! [`crate::oauth`], which compiles for every build. This module holds only the
+//! `reqwest`-backed REST mapping and is therefore native-only.
 
 use crate::connector::{chunk_plan, chunk_range, content_range, Connector, KindInfo};
 use crate::cred::OAuthCredential;
 use crate::error::{KdError, Result};
-use crate::model::{now_ms, ChunkSession, Page, ProbeInfo, RemoteEntry};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
+use crate::model::{ChunkSession, Page, ProbeInfo, RemoteEntry};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
-use rand::RngCore;
 use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_TYPE, LOCATION};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::time::Duration;
-use url::Url;
 
 /// Google resumable chunks must be a multiple of 256 KiB (last part exempt).
 const GOOGLE_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
@@ -35,250 +29,8 @@ const ONEDRIVE_PATH_SET: percent_encoding::AsciiSet = NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
-pub const GOOGLE_AUTHORIZE: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-pub const GOOGLE_TOKEN: &str = "https://oauth2.googleapis.com/token";
-pub const GOOGLE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 pub const GOOGLE_API: &str = "https://www.googleapis.com/drive/v3";
 pub const GOOGLE_UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3";
-pub const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:53682/callback";
-
-/// PKCE verifier, S256 challenge, and CSRF state.
-#[derive(Debug, Clone)]
-pub struct Pkce {
-    pub verifier: String,
-    pub challenge: String,
-    pub state: String,
-}
-
-impl Pkce {
-    pub fn generate() -> Pkce {
-        let mut verifier_bytes = [0u8; 64];
-        rand::thread_rng().fill_bytes(&mut verifier_bytes);
-        let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
-        let mut state_bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut state_bytes);
-        let state = URL_SAFE_NO_PAD.encode(state_bytes);
-        let challenge = s256_challenge(&verifier);
-        Pkce {
-            verifier,
-            challenge,
-            state,
-        }
-    }
-
-    pub fn is_well_formed(&self) -> bool {
-        let len = self.verifier.len();
-        (43..=128).contains(&len)
-            && self
-                .verifier
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
-    }
-}
-
-pub fn s256_challenge(verifier: &str) -> String {
-    let digest = Sha256::digest(verifier.as_bytes());
-    URL_SAFE_NO_PAD.encode(digest)
-}
-
-#[derive(Debug, Clone)]
-pub struct OAuthClientConfig {
-    pub authorize_endpoint: String,
-    pub token_endpoint: String,
-    pub client_id: String,
-    pub scopes: String,
-    pub redirect_uri: String,
-}
-
-impl OAuthClientConfig {
-    pub fn google(client_id: &str) -> OAuthClientConfig {
-        OAuthClientConfig {
-            authorize_endpoint: GOOGLE_AUTHORIZE.to_string(),
-            token_endpoint: GOOGLE_TOKEN.to_string(),
-            client_id: client_id.to_string(),
-            scopes: GOOGLE_SCOPE.to_string(),
-            redirect_uri: DEFAULT_REDIRECT_URI.to_string(),
-        }
-    }
-
-    pub fn onedrive(client_id: &str) -> OAuthClientConfig {
-        OAuthClientConfig {
-            authorize_endpoint: ONEDRIVE_AUTHORIZE.to_string(),
-            token_endpoint: ONEDRIVE_TOKEN.to_string(),
-            client_id: client_id.to_string(),
-            scopes: ONEDRIVE_SCOPE.to_string(),
-            redirect_uri: DEFAULT_REDIRECT_URI.to_string(),
-        }
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        if self.client_id.trim().is_empty() {
-            return Err(KdError::invalid(
-                "OAuth client id is not configured for this build",
-            ));
-        }
-        Url::parse(&self.authorize_endpoint)?;
-        Url::parse(&self.token_endpoint)?;
-        Url::parse(&self.redirect_uri)?;
-        Ok(())
-    }
-}
-
-/// Build the authorize URL the host opens in the system browser.
-pub fn authorize_url(config: &OAuthClientConfig, pkce: &Pkce) -> Result<String> {
-    config.validate()?;
-    if !pkce.is_well_formed() {
-        return Err(KdError::internal(
-            "PKCE verifier is not RFC 7636 conformant",
-        ));
-    }
-    let mut url = Url::parse(&config.authorize_endpoint)?;
-    url.query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", &config.client_id)
-        .append_pair("redirect_uri", &config.redirect_uri)
-        .append_pair("scope", &config.scopes)
-        .append_pair("state", &pkce.state)
-        .append_pair("code_challenge", &pkce.challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("access_type", "offline")
-        .append_pair("prompt", "consent");
-    Ok(url.to_string())
-}
-
-#[derive(Debug, Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    #[serde(default)]
-    expires_in: Option<i64>,
-    #[serde(default)]
-    scope: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OAuthErrorBody {
-    #[serde(default)]
-    error: String,
-    #[serde(default)]
-    error_description: Option<String>,
-}
-
-fn token_error(status: StatusCode, body: &str) -> KdError {
-    let parsed: Option<OAuthErrorBody> = serde_json::from_str(body).ok();
-    let detail = parsed
-        .as_ref()
-        .map(|e| {
-            let desc = e.error_description.clone().unwrap_or_default();
-            format!("{} {}", e.error, desc).trim().to_string()
-        })
-        .unwrap_or_else(|| body.chars().take(120).collect());
-    if status == StatusCode::BAD_REQUEST || status == StatusCode::UNAUTHORIZED {
-        KdError::auth(format!("token endpoint rejected the grant: {detail}"))
-    } else {
-        KdError::network(format!("token endpoint returned {status}: {detail}"))
-    }
-}
-
-fn to_credential(response: TokenResponse, config: &OAuthClientConfig) -> OAuthCredential {
-    OAuthCredential {
-        access_token: response.access_token,
-        refresh_token: response.refresh_token,
-        expires_at: response.expires_in.map(|seconds| now_ms() + seconds * 1000),
-        token_endpoint: config.token_endpoint.clone(),
-        client_id: config.client_id.clone(),
-        scope: response.scope.unwrap_or_else(|| config.scopes.clone()),
-    }
-}
-
-/// Exchange an authorization code for tokens. `state` is verified by the caller
-/// against the value stored at `authorize_url` time.
-pub fn exchange_code(
-    config: &OAuthClientConfig,
-    pkce: &Pkce,
-    code: &str,
-) -> Result<OAuthCredential> {
-    config.validate()?;
-    if code.trim().is_empty() {
-        return Err(KdError::invalid("authorization code is empty"));
-    }
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()?;
-    let response = client
-        .post(&config.token_endpoint)
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("client_id", config.client_id.as_str()),
-            ("redirect_uri", config.redirect_uri.as_str()),
-            ("code_verifier", pkce.verifier.as_str()),
-        ])
-        .send()?;
-    let status = response.status();
-    let body = response.text()?;
-    if !status.is_success() {
-        return Err(token_error(status, &body));
-    }
-    let token: TokenResponse = serde_json::from_str(&body)
-        .map_err(|err| KdError::auth(format!("token response is malformed: {err}")))?;
-    Ok(to_credential(token, config))
-}
-
-/// Refresh an access token. `invalid_grant` maps to `KD_E_AUTH_REQUIRED`.
-pub fn refresh_access_token(
-    config: &OAuthClientConfig,
-    refresh_token: &str,
-) -> Result<OAuthCredential> {
-    config.validate()?;
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()?;
-    let response = client
-        .post(&config.token_endpoint)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("client_id", config.client_id.as_str()),
-        ])
-        .send()?;
-    let status = response.status();
-    let body = response.text()?;
-    if !status.is_success() {
-        return Err(token_error(status, &body));
-    }
-    let token: TokenResponse = serde_json::from_str(&body)
-        .map_err(|err| KdError::auth(format!("refresh response is malformed: {err}")))?;
-    Ok(to_credential(token, config))
-}
-
-/// Extract the `code` and `state` query parameters from the redirect URL.
-pub fn parse_redirect(redirect_url: &str) -> Result<(String, String)> {
-    let url = Url::parse(redirect_url)?;
-    let mut code = None;
-    let mut state = None;
-    let mut error = None;
-    for (key, value) in url.query_pairs() {
-        match key.as_ref() {
-            "code" => code = Some(value.to_string()),
-            "state" => state = Some(value.to_string()),
-            "error" => error = Some(value.to_string()),
-            _ => {}
-        }
-    }
-    if let Some(error) = error {
-        return Err(KdError::auth(format!("authorization denied: {error}")));
-    }
-    match (code, state) {
-        (Some(code), Some(state)) => Ok((code, state)),
-        _ => Err(KdError::invalid(
-            "redirect URL is missing the code or state parameter",
-        )),
-    }
-}
 
 /// Resolve the Google client id from the environment. Public clients are not
 /// secrets; the id is supplied by the host app at build or run time.
@@ -846,10 +598,6 @@ impl Connector for GoogleDriveConnector {
 /// app's `/Apps/KylinDriver` folder; `special/approot` addresses that root and
 /// Graph auto-creates intermediate folders on upload. The connector only needs
 /// the bearer access token from the PKCE core.
-pub const ONEDRIVE_AUTHORIZE: &str =
-    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
-pub const ONEDRIVE_TOKEN: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
-pub const ONEDRIVE_SCOPE: &str = "Files.ReadWrite.AppFolder offline_access";
 pub const ONEDRIVE_GRAPH: &str = "https://graph.microsoft.com/v1.0";
 
 pub fn onedrive_client_id() -> Option<String> {
@@ -1356,65 +1104,4 @@ pub fn onedrive_descriptor() -> Option<&'static KindInfo> {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StoredOAuth {
     pub credential: OAuthCredential,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error::KdCode;
-
-    #[test]
-    fn rfc7636_vector() {
-        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-        assert_eq!(
-            s256_challenge(verifier),
-            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-        );
-    }
-
-    #[test]
-    fn generated_pkce_is_well_formed() {
-        for _ in 0..20 {
-            let pkce = Pkce::generate();
-            assert!(
-                pkce.is_well_formed(),
-                "verifier len={}",
-                pkce.verifier.len()
-            );
-            assert_eq!(pkce.challenge, s256_challenge(&pkce.verifier));
-            assert!(pkce.state.len() >= 32);
-        }
-    }
-
-    #[test]
-    fn authorize_url_contains_pkce_parameters() {
-        let config = OAuthClientConfig::google("test-client-id");
-        let pkce = Pkce::generate();
-        let url = authorize_url(&config, &pkce).unwrap();
-        assert!(url.contains("code_challenge_method=S256"));
-        assert!(url.contains(&format!("code_challenge={}", pkce.challenge)));
-        assert!(url.contains(&format!("state={}", pkce.state)));
-        assert!(url.contains("drive.file"));
-        assert!(!url.contains("client_secret"));
-    }
-
-    #[test]
-    fn empty_client_id_is_rejected() {
-        let config = OAuthClientConfig::google("");
-        let pkce = Pkce::generate();
-        assert_eq!(
-            authorize_url(&config, &pkce).unwrap_err().code,
-            KdCode::InvalidArg
-        );
-    }
-
-    #[test]
-    fn redirect_parsing() {
-        let (code, state) =
-            parse_redirect("http://127.0.0.1:53682/callback?code=abc&state=xyz").unwrap();
-        assert_eq!(code, "abc");
-        assert_eq!(state, "xyz");
-        assert!(parse_redirect("http://127.0.0.1:53682/callback?error=access_denied").is_err());
-        assert!(parse_redirect("http://127.0.0.1:53682/callback").is_err());
-    }
 }

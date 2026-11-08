@@ -54,7 +54,7 @@ Native-vs-web is one cargo feature, not a scatter of `cfg` attributes:
 ```toml
 [features]
 default = ["native"]
-native  = ["rusqlite", "reqwest"]   # both deps optional
+native  = ["rusqlite", "reqwest", "md-5"]   # all three deps optional
 ```
 
 - Native builds (and the `cargo test/clippy --workspace` gate) keep `default`, so
@@ -75,7 +75,7 @@ native  = ["rusqlite", "reqwest"]   # both deps optional
 | B2 | Bundled SQLite is unconditional and hard-wired | `rusqlite`/`SqliteStore` gated behind `native`; `StorageClient::new` selects `HostKvStore(MemoryKv)` on wasm. The `MetaStore` abstraction is now actually wired for runtime selection. |
 | B3 | Connectors use blocking `reqwest` | `cloud`/`huawei`/`webdav` modules and imports gated behind `native` (`connector/mod.rs`); `icloud` stays (no `reqwest`) so `runtime_probe` still answers. Wasm `connector_for` returns `UnavailableConnector` per kind until the host registers one — that registry is the transport seam. |
 | B4 | Sync engine runs an OS-thread worker | The worker thread, `kick` channel, and `shutdown` join are `cfg(native)`. On wasm `request_sync` runs `flush_all()` **and** a `sync_pass()` inline (host-driven, no thread — matching the native worker's `handle_request`), and `start`/`kick`/`shutdown` are no-ops; a whole-pass re-entrancy flag rejects a status callback that re-enters `sync()`. |
-| B5 | Delivery model is a C-ABI lib, not `.wasm` | js-lite is its **own** `#[wasm_bindgen]` surface (`KdClient`), not a reuse of the `kd_*` header. The `kd_*` C ABI and `ffi.rs` are untouched — the oauth methods keep typed-unavailable bodies on wasm so `ffi.rs` still compiles. |
+| B5 | Delivery model is a C-ABI lib, not `.wasm` | js-lite is its **own** `#[wasm_bindgen]` surface (`KdClient`), not a reuse of the `kd_*` header. The `kd_*` C ABI and `ffi.rs` are untouched — the OAuth core now lives in the platform-neutral `oauth` module and the `kd_*` oauth methods share it, so `ffi.rs` still compiles on wasm. |
 | B6 | Blob store + file logger use `std::fs` | New `content.rs`: a `BlobStore` trait with `MemoryBlobStore` (always) + `FsBlobStore` (`native`). `sync.rs`/`api.rs` talk only through the seam. Wasm uses `NullLogger` (the existing `FileLogger` is native-selected) and does **not** require a `data_dir`. |
 
 ## 4. js-lite wrapper shape
@@ -86,7 +86,8 @@ excluded from the root workspace and the host `--workspace` gate stays untouched
 - Depends on `kylindriver` by path with `default-features = false`.
 - `src/lib.rs`: `#[wasm_bindgen] pub struct KdClient { inner: Arc<StorageClient> }`
   over the local-first surface (connect / put / get / list / delete / sync /
-  queue_stats / vault_* / providers / last_status / subscribe_status / client_id).
+  queue_stats / vault_* / providers / last_status / subscribe_status / client_id),
+  plus `oauth_start` / `oauth_complete` and the `withStorageAndOAuth` constructor.
   Structured results cross the boundary as JSON; errors cross as a JS `Error` with a
   numeric `.code`.
 - `ui/chooser.js` + `ui/status-card.js` hold the byte-identical §4.1 / §4.6 copy.
@@ -122,5 +123,17 @@ The native gate is unchanged and green: `python3 scripts/build.py test`.
   ref (OPFS files via a worker's sync access handle). Both `HostKv` and `BlobStore`
   implementations are synchronous by necessity (see `src/host_storage.rs`); a
   plain `new KdClient()` still keeps everything in process memory.
-- **Cloud providers on web:** Google/OneDrive/HUAWEI keep returning typed-unavailable
-  on wasm until both the transport (step 2) and their OAuth flow are ported.
+- **Cloud providers on web:** implemented (plan §9.1 R-03). The OAuth 2.0 PKCE core
+  is a platform-neutral module (`core/local/src/oauth.rs`); the token POST goes
+  through a `TokenTransport` — `reqwest` on native, a synchronous host object on
+  web (`KdClient.withStorageAndOAuth(kv, blobs, http, { clientIds, redirectUris })`).
+  `oauth_start` / `oauth_complete` persist the tokens, `connect()` attaches them to
+  a provider row local-first, and the cloud REST connector is registered by the
+  host through the same `attach_transport()` seam as WebDAV. The host connector
+  reads the token with `oauth_credential(providerId)` and refreshes it with
+  `oauth_refresh(providerId)` — both use the same host transport, so a long-lived
+  session survives token expiry. **Residual runtime requirement (not code):** a
+  registered OAuth app per provider (client id + a redirect URI the browser can
+  receive, e.g. a custom scheme or HTTPS callback page), and a synchronous
+  `fetch`/XHR shim — in a browser that means a worker, because the blocking kernel
+  cannot await a Promise.

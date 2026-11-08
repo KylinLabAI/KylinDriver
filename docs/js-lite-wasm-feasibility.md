@@ -142,8 +142,11 @@ put/get/list surface, the typed-unavailable boundary (code 4), the sync problem 
 vault rejection (code 8), and the byte-identical §4.1/§4.6 copy run under `node --test`;
 a remote flush stays typed-unavailable until the host attaches a transport. The
 engineering tracker lives separately in `KylinLab.OPC.Engineering`
-(`projects/KylinDriver/plan/kylindriver-sdk-plan.md` §3.2), where the js-lite row records the
-delivered wrapper plus the remaining host-transport/OAuth boundary (R-03 in §9.1).
+(`projects/KylinDriver/plan/kylindriver-sdk-plan.md` §3.2). The host-transport/OAuth
+boundary (R-03 in §9.1) is implemented in code: the PKCE core is platform-neutral,
+the token exchange runs over the host `postForm` transport, and cloud providers use
+the same `attach_transport` seam; only a registered OAuth app and a synchronous
+browser fetch shim remain as runtime prerequisites.
 
 ## 6. Reproduction
 
