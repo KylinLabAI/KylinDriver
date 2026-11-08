@@ -18,6 +18,7 @@ pub mod ffi;
 pub mod logger;
 pub mod meta;
 pub mod model;
+pub mod oauth;
 pub mod relay;
 pub mod sync;
 pub mod vault;

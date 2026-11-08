@@ -1,7 +1,7 @@
 //! HUAWEI Drive connector: Drive Kit REST + HMS OAuth 2.0 PKCE
 //! (tech_design.md §3.5).
 //!
-//! Sign-in reuses the shared PKCE core in [`crate::connector::cloud`]; only the
+//! Sign-in reuses the shared PKCE core in [`crate::oauth`]; only the
 //! endpoint set and the REST mapping are HUAWEI-specific. Objects are addressed
 //! by `fileId`, so the connector resolves a logical path segment by segment
 //! from the drive root exactly like the Google Drive connector does.
@@ -12,21 +12,18 @@
 //! Google Drive and OneDrive there is no composite marker here: a metadata-only
 //! remote change is indistinguishable from a content change.
 
-use crate::connector::cloud::{OAuthClientConfig, DEFAULT_REDIRECT_URI};
 use crate::connector::{
     chunk_plan, chunk_range, is_staging_path, staged_part_path, ChunkSession, Connector, KindInfo,
 };
 use crate::error::{KdError, Result};
 use crate::model::{Page, ProbeInfo, RemoteEntry};
+use crate::oauth::OAuthClientConfig;
 use reqwest::blocking::Client;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::time::Duration;
 
-pub const HUAWEI_AUTHORIZE: &str = "https://accounts.huawei.com/oauth2/v3/authorize";
-pub const HUAWEI_TOKEN: &str = "https://accounts.huawei.com/oauth2/v3/token";
-pub const HUAWEI_SCOPE: &str = "https://www.huawei.com/auth/drive";
 pub const HUAWEI_DRIVE_API: &str = "https://drive.cloud.huawei.com/api/drive/v1";
 pub const HUAWEI_FOLDER_MIME: &str = "application/vnd.huawei.drive.folder";
 
@@ -49,13 +46,7 @@ pub fn huawei_client_id() -> Option<String> {
 
 /// HMS OAuth client profile (same PKCE core as the other cloud providers).
 pub fn huawei_oauth_config(client_id: &str) -> OAuthClientConfig {
-    OAuthClientConfig {
-        authorize_endpoint: HUAWEI_AUTHORIZE.to_string(),
-        token_endpoint: HUAWEI_TOKEN.to_string(),
-        client_id: client_id.to_string(),
-        scopes: HUAWEI_SCOPE.to_string(),
-        redirect_uri: DEFAULT_REDIRECT_URI.to_string(),
-    }
+    OAuthClientConfig::huawei(client_id)
 }
 
 #[derive(Debug, Deserialize)]
@@ -631,6 +622,7 @@ pub fn huawei_descriptor() -> Option<&'static KindInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oauth::{DEFAULT_REDIRECT_URI, HUAWEI_AUTHORIZE, HUAWEI_SCOPE, HUAWEI_TOKEN};
 
     fn file(name: &str, version: Option<&str>) -> DriveKitFile {
         DriveKitFile {

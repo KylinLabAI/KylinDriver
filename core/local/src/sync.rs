@@ -3,7 +3,7 @@
 //! Runs on one dedicated worker thread; no async runtime (tech_design.md §3.3/§4).
 
 #[cfg(feature = "native")]
-use crate::connector::cloud::{refresh_access_token, GoogleDriveConnector, OAuthClientConfig};
+use crate::connector::cloud::GoogleDriveConnector;
 #[cfg(feature = "native")]
 use crate::connector::huawei::HuaweiDriveConnector;
 #[cfg(feature = "native")]
@@ -19,6 +19,10 @@ use crate::error::{KdCode, KdError, Result};
 use crate::logger::{Level, Logger};
 use crate::meta::MetaStore;
 use crate::model::*;
+#[cfg(feature = "native")]
+use crate::oauth::{
+    refresh_access_token, OAuthClientConfig, DEFAULT_REDIRECT_URI, GOOGLE_AUTHORIZE,
+};
 use crate::vault::Vault;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -370,12 +374,11 @@ impl SyncEngine {
                 {
                     if let Some(refresh) = cred.refresh_token.clone() {
                         let config = OAuthClientConfig {
-                            authorize_endpoint: crate::connector::cloud::GOOGLE_AUTHORIZE
-                                .to_string(),
+                            authorize_endpoint: GOOGLE_AUTHORIZE.to_string(),
                             token_endpoint: cred.token_endpoint.clone(),
                             client_id: cred.client_id.clone(),
                             scopes: cred.scope.clone(),
-                            redirect_uri: crate::connector::cloud::DEFAULT_REDIRECT_URI.to_string(),
+                            redirect_uri: DEFAULT_REDIRECT_URI.to_string(),
                         };
                         let refreshed = refresh_access_token(&config, &refresh)?;
                         let mut updated = refreshed;

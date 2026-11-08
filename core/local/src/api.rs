@@ -1,12 +1,9 @@
 //! Public Rust API behind the C ABI: local-first operations, providers, vault.
 
 #[cfg(feature = "native")]
-use crate::connector::cloud::{
-    authorize_url, exchange_code, google_client_id, onedrive_client_id, parse_redirect,
-    OAuthClientConfig, OneDriveConnector, Pkce,
-};
+use crate::connector::cloud::{google_client_id, onedrive_client_id, OneDriveConnector};
 #[cfg(feature = "native")]
-use crate::connector::huawei::{huawei_client_id, huawei_oauth_config, HuaweiDriveConnector};
+use crate::connector::huawei::{huawei_client_id, HuaweiDriveConnector};
 #[cfg(feature = "native")]
 use crate::connector::icloud::{ICloudConnector, ICLOUD_LABEL};
 #[cfg(feature = "native")]
@@ -16,7 +13,6 @@ use crate::connector::{chunk_range, kind_info, require_kind, runtime_probe, Conn
 use crate::content::FsBlobStore;
 #[cfg(not(feature = "native"))]
 use crate::content::{BlobStore, MemoryBlobStore};
-#[cfg(feature = "native")]
 use crate::cred::load_json;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use crate::cred::OsCredStore;
@@ -31,6 +27,9 @@ use crate::meta::SqliteStore;
 #[cfg(not(feature = "native"))]
 use crate::meta::{HostKv, HostKvStore, MemoryKv};
 use crate::model::*;
+use crate::oauth::{
+    authorize_url, exchange_code_with, parse_redirect, OAuthClientConfig, Pkce, TokenTransport,
+};
 use crate::sync::{StatusHub, StatusSink, SyncEngine, SyncPolicy};
 use crate::vault::{new_salt, Vault};
 use base64::engine::general_purpose::STANDARD;
@@ -50,12 +49,33 @@ const VAULT_VERIFY_TEXT: &[u8] = b"kylindriver-vault-v1";
 /// Secure-store key prefix for tokens obtained by `oauth_complete` but not yet
 /// attached to a provider row. The key survives a crash between the redirect
 /// exchange and `connect`, so authorization is never lost mid-flow.
-#[cfg(feature = "native")]
 const PENDING_OAUTH_PREFIX: &str = "kd-oauth-pending-";
 
-#[cfg(feature = "native")]
 fn pending_oauth_ref(kind: &str) -> String {
     format!("{PENDING_OAUTH_PREFIX}{kind}")
+}
+
+/// Endpoint set and scope for a provider kind. Available on every build so the
+/// web host can run the same PKCE flow as native.
+fn oauth_config(
+    kind: &str,
+    client_id: &str,
+    redirect_uri: Option<&str>,
+) -> Result<OAuthClientConfig> {
+    let mut config = match kind {
+        "google_drive" => OAuthClientConfig::google(client_id),
+        "onedrive" => OAuthClientConfig::onedrive(client_id),
+        "huawei_drive" => OAuthClientConfig::huawei(client_id),
+        _ => {
+            return Err(KdError::unavailable(format!(
+                "OAuth is not implemented for {kind} in this build"
+            )))
+        }
+    };
+    if let Some(redirect_uri) = redirect_uri {
+        config.redirect_uri = redirect_uri.to_string();
+    }
+    Ok(config)
 }
 
 pub struct ClientConfig {
@@ -74,6 +94,19 @@ pub struct ClientConfig {
     /// Web build only: host-supplied content backend, addressed by content ref.
     #[cfg(not(feature = "native"))]
     pub blob_store: Option<Arc<dyn crate::content::BlobStore>>,
+    /// OAuth client ids by provider kind (`google_drive`, `onedrive`,
+    /// `huawei_drive`). Public client ids are not secrets; the web build has no
+    /// process environment, so the host passes them here, while native builds
+    /// fall back to `KYLINDRIVER_*_CLIENT_ID`.
+    pub oauth_client_ids: HashMap<String, String>,
+    /// Synchronous HTTP transport for the OAuth token endpoint. Native builds
+    /// use the built-in blocking client; the web build must supply one, or
+    /// `oauth_complete` reports the typed-unavailable boundary.
+    pub host_http: Option<Arc<dyn TokenTransport>>,
+    /// Per-kind OAuth redirect URI. Native defaults to the loopback listener;
+    /// a web host registers a public/custom-scheme URI here, because a browser
+    /// cannot receive the loopback callback.
+    pub oauth_redirect_uris: HashMap<String, String>,
 }
 
 impl ClientConfig {
@@ -90,6 +123,9 @@ impl ClientConfig {
             host_kv: None,
             #[cfg(not(feature = "native"))]
             blob_store: None,
+            oauth_client_ids: HashMap::new(),
+            host_http: None,
+            oauth_redirect_uris: HashMap::new(),
         }
     }
 }
@@ -130,13 +166,16 @@ pub struct StorageClient {
     logger: Arc<dyn Logger>,
     sync: Arc<SyncEngine>,
     status: Arc<StatusHub>,
-    #[cfg(feature = "native")]
-    pending_oauth: Mutex<HashMap<String, Pkce>>,
-    // Retained for the OAuth hand-off (native); never read in the web build.
-    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    /// Pending PKCE flows keyed by `state`, holding `(kind, pkce)` so a second
+    /// `oauth_start` for the same kind cannot invalidate the first.
+    pending_oauth: Mutex<HashMap<String, (String, Pkce)>>,
+    // Tokens obtained before `connect` attaches them to a provider row.
     pending_tokens: Mutex<HashMap<String, OAuthCredential>>,
-    #[cfg_attr(not(feature = "native"), allow(dead_code))]
-    last_redirect: Mutex<Option<String>>,
+    /// `(redirect_url, kind)` of the last completed exchange, for idempotency.
+    last_redirect: Mutex<Option<(String, String)>>,
+    oauth_client_ids: HashMap<String, String>,
+    host_http: Option<Arc<dyn TokenTransport>>,
+    oauth_redirect_uris: HashMap<String, String>,
 }
 
 impl Drop for StorageClient {
@@ -215,6 +254,9 @@ impl StorageClient {
             pending_oauth: Mutex::new(HashMap::new()),
             pending_tokens: Mutex::new(HashMap::new()),
             last_redirect: Mutex::new(None),
+            oauth_client_ids: config.oauth_client_ids,
+            host_http: config.host_http,
+            oauth_redirect_uris: config.oauth_redirect_uris,
         }))
     }
 
@@ -255,8 +297,12 @@ impl StorageClient {
             logger,
             sync,
             status,
+            pending_oauth: Mutex::new(HashMap::new()),
             pending_tokens: Mutex::new(HashMap::new()),
             last_redirect: Mutex::new(None),
+            oauth_client_ids: config.oauth_client_ids,
+            host_http: config.host_http,
+            oauth_redirect_uris: config.oauth_redirect_uris,
         }))
     }
 
@@ -333,20 +379,75 @@ impl StorageClient {
         }
     }
 
-    /// Web build: only WebDAV is in scope, and even it is local-first — the
-    /// provider row and credentials persist so the queue, records, and privacy
-    /// lock are real, but remote flush needs the host transport (step 2), so the
-    /// connector resolves to typed-unavailable. Every other kind reports the same.
+    /// Web build: every implemented kind is local-first — the provider row and
+    /// credentials persist so the queue, records, and privacy lock are real, but
+    /// remote flush needs the host transport, so the connector resolves to
+    /// typed-unavailable until the host attaches one.
     #[cfg(not(feature = "native"))]
     pub fn connect(&self, request: ConnectRequest) -> Result<String> {
         let info = require_kind(&request.kind)?;
-        if request.kind == "webdav" {
-            return self.connect_webdav_local(&request);
+        match request.kind.as_str() {
+            "webdav" => self.connect_webdav_local(&request),
+            // Cloud kinds need PKCE tokens from `oauth_complete`; the REST
+            // connector itself only exists on the host side, registered through
+            // the same synchronous transport seam as WebDAV.
+            "google_drive" | "onedrive" | "huawei_drive" => self.connect_cloud_local(&request),
+            _ => Err(KdError::unavailable(format!(
+                "{} is not reachable from the web build yet",
+                info.display_name
+            ))),
         }
-        Err(KdError::unavailable(format!(
-            "{} is not reachable from the web build yet: the host transport (step 2) is required",
-            info.display_name
-        )))
+    }
+
+    /// Web cloud connect: attach the tokens from `oauth_complete` to a provider
+    /// row. No REST connector is built here — the host registers a synchronous
+    /// one through its transport seam, exactly like WebDAV.
+    #[cfg(not(feature = "native"))]
+    fn connect_cloud_local(&self, request: &ConnectRequest) -> Result<String> {
+        let kind = request.kind.as_str();
+        let pending_ref = pending_oauth_ref(kind);
+        let from_memory = self
+            .pending_tokens
+            .lock()
+            .ok()
+            .and_then(|tokens| tokens.get(kind).cloned());
+        let credential = match from_memory {
+            Some(credential) => credential,
+            None => load_json::<OAuthCredential>(&*self.creds, &pending_ref)?.ok_or_else(|| {
+                KdError::auth(format!(
+                    "{kind} has no tokens yet; run oauth_start then oauth_complete"
+                ))
+            })?,
+        };
+        let label = match kind {
+            "google_drive" => "Google Drive",
+            "onedrive" => "Microsoft OneDrive",
+            _ => "HUAWEI Drive",
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let cred_ref = format!("kd-{id}");
+        store_json(&*self.creds, &cred_ref, &credential)?;
+        let mut provider = ProviderConfig::new(
+            &id,
+            kind,
+            request.label.as_deref().unwrap_or(label),
+            "pkce",
+            Some(cred_ref.clone()),
+        );
+        provider.status = PROVIDER_CONNECTED.to_string();
+        if let Err(err) = self.meta.upsert_provider(&provider) {
+            // Roll back the credential so a failed row never leaves a secret
+            // orphaned under `kd-{id}`.
+            let _ = self.creds.delete(&cred_ref);
+            return Err(err);
+        }
+        // The pending key is a one-shot hand-off; the provider owns the
+        // credential from here on.
+        let _ = self.creds.delete(&pending_ref);
+        if let Ok(mut tokens) = self.pending_tokens.lock() {
+            tokens.remove(kind);
+        }
+        Ok(id)
     }
 
     /// Find a persisted WebDAV provider with the same endpoint and username.
@@ -670,88 +771,117 @@ impl StorageClient {
         Ok(())
     }
 
-    #[cfg(feature = "native")]
+    /// Begin a PKCE sign-in. The host opens the returned URL in the system
+    /// browser (native) or a popup/iframe (web) and later hands the redirect URL
+    /// back to [`StorageClient::oauth_complete`].
+    ///
+    /// The client id comes from [`ClientConfig::oauth_client_ids`] when the host
+    /// supplied one, otherwise from the matching `KYLINDRIVER_*_CLIENT_ID`
+    /// environment variable (native builds).
     pub fn oauth_start(&self, kind: &str) -> Result<String> {
         let client_id = self.oauth_client_id(kind)?;
-        let config = self.oauth_config(kind, &client_id)?;
+        let redirect = self.oauth_redirect(kind);
+        let config = oauth_config(kind, &client_id, Some(&redirect))?;
         let pkce = Pkce::generate();
         let url = authorize_url(&config, &pkce)?;
         if let Ok(mut pending) = self.pending_oauth.lock() {
-            pending.insert(kind.to_string(), pkce);
+            pending.insert(pkce.state.clone(), (kind.to_string(), pkce));
         }
         Ok(url)
     }
 
-    #[cfg(feature = "native")]
-    fn oauth_client_id(&self, kind: &str) -> Result<String> {
-        let resolved = match kind {
-            "google_drive" => google_client_id(),
-            "onedrive" => onedrive_client_id(),
-            "huawei_drive" => huawei_client_id(),
-            _ => None,
-        };
-        resolved.ok_or_else(|| {
-            KdError::invalid(format!(
-                "OAuth is not configured for {kind}; set the matching KYLINDRIVER_*_CLIENT_ID"
-            ))
-        })
+    /// The redirect URI for a kind: the host-supplied one when present, else
+    /// the native loopback listener.
+    fn oauth_redirect(&self, kind: &str) -> String {
+        self.oauth_redirect_uris
+            .get(kind)
+            .map(|uri| uri.trim())
+            .filter(|uri| !uri.is_empty())
+            .map(|uri| uri.to_string())
+            .unwrap_or_else(|| crate::oauth::DEFAULT_REDIRECT_URI.to_string())
     }
 
-    #[cfg(feature = "native")]
-    fn oauth_config(&self, kind: &str, client_id: &str) -> Result<OAuthClientConfig> {
-        match kind {
-            "google_drive" => Ok(OAuthClientConfig::google(client_id)),
-            "onedrive" => Ok(OAuthClientConfig::onedrive(client_id)),
-            "huawei_drive" => Ok(huawei_oauth_config(client_id)),
-            _ => Err(KdError::unavailable(format!(
-                "OAuth is not implemented for {kind} in this build"
-            ))),
+    fn oauth_client_id(&self, kind: &str) -> Result<String> {
+        if let Some(id) = self
+            .oauth_client_ids
+            .get(kind)
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+        {
+            return Ok(id.to_string());
+        }
+        #[cfg(feature = "native")]
+        {
+            let resolved = match kind {
+                "google_drive" => google_client_id(),
+                "onedrive" => onedrive_client_id(),
+                "huawei_drive" => huawei_client_id(),
+                _ => None,
+            };
+            if let Some(id) = resolved {
+                return Ok(id);
+            }
+        }
+        Err(KdError::invalid(format!(
+            "OAuth is not configured for {kind}; set ClientConfig::oauth_client_ids or the matching KYLINDRIVER_*_CLIENT_ID"
+        )))
+    }
+
+    /// The synchronous transport used for the token POST: a host-injected one
+    /// wins everywhere; otherwise native falls back to the built-in blocking
+    /// client, and the web build reports the typed-unavailable boundary.
+    fn token_transport(&self) -> Result<Arc<dyn TokenTransport>> {
+        if let Some(transport) = &self.host_http {
+            return Ok(transport.clone());
+        }
+        #[cfg(feature = "native")]
+        {
+            Ok(Arc::new(crate::oauth::ReqwestTransport::new()))
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            Err(KdError::unavailable(
+                "OAuth token exchange needs the host HTTP transport; pass a TokenTransport in ClientConfig",
+            ))
         }
     }
 
-    #[cfg(feature = "native")]
+    /// Complete a sign-in from the redirect URL the provider sent back. `state`
+    /// is matched against the pending value from [`StorageClient::oauth_start`].
     pub fn oauth_complete(&self, redirect_url: &str) -> Result<()> {
         let (code, state) = parse_redirect(redirect_url)?;
-        let kind = {
-            let pending = self
-                .pending_oauth
-                .lock()
-                .map_err(|_| KdError::internal("oauth state poisoned"))?;
-            pending
-                .iter()
-                .find(|(_, pkce)| pkce.state == state)
-                .map(|(kind, _)| kind.clone())
-        };
-        let Some(kind) = kind else {
-            if self
-                .last_redirect
-                .lock()
-                .map(|last| last.as_deref() == Some(redirect_url))
-                .unwrap_or(false)
-                && self
-                    .pending_tokens
-                    .lock()
-                    .map(|tokens| !tokens.is_empty())
-                    .unwrap_or(false)
-            {
-                return Ok(());
+        let matched = self
+            .pending_oauth
+            .lock()
+            .map_err(|_| KdError::internal("oauth state poisoned"))?
+            .get(&state)
+            .cloned();
+        let Some((kind, pkce)) = matched else {
+            // Idempotency: a redirect replayed after the exchange succeeded is a
+            // no-op, but only when the same URL was already completed for this
+            // kind and its pending credential still exists.
+            let replay = self.last_redirect.lock().ok().and_then(|last| {
+                last.as_ref()
+                    .filter(|(url, _)| url == redirect_url)
+                    .map(|(_, kind)| kind.clone())
+            });
+            if let Some(kind) = replay {
+                if load_json::<OAuthCredential>(&*self.creds, &pending_oauth_ref(&kind))?.is_some()
+                {
+                    return Ok(());
+                }
             }
             return Err(KdError::auth(
                 "no pending authorization matches this redirect (state mismatch)",
             ));
         };
-        let pkce = self
-            .pending_oauth
-            .lock()
-            .map_err(|_| KdError::internal("oauth state poisoned"))?
-            .get(&kind)
-            .cloned()
-            .ok_or_else(|| KdError::auth("authorization state disappeared"))?;
         // Reuse the same resolution as `oauth_start`, so a kind wired there can
         // never fall through to a different client id or endpoint set here.
         let client_id = self.oauth_client_id(&kind)?;
-        let config = self.oauth_config(&kind, &client_id)?;
-        let credential = exchange_code(&config, &pkce, &code)?;
+        let redirect = self.oauth_redirect(&kind);
+        let config = oauth_config(&kind, &client_id, Some(&redirect))?;
+        let transport = self.token_transport()?;
+        let credential = exchange_code_with(transport.as_ref(), &config, &pkce, &code)?;
         // Persist before returning: a crash between the redirect exchange and
         // `connect` must not lose the authorization.
         store_json(&*self.creds, &pending_oauth_ref(&kind), &credential)?;
@@ -759,29 +889,90 @@ impl StorageClient {
             tokens.insert(kind.clone(), credential);
         }
         if let Ok(mut pending) = self.pending_oauth.lock() {
-            pending.remove(&kind);
+            pending.remove(&state);
         }
         if let Ok(mut last) = self.last_redirect.lock() {
-            *last = Some(redirect_url.to_string());
+            *last = Some((redirect_url.to_string(), kind));
         }
         Ok(())
     }
 
-    /// Web build: OAuth sign-in runs through the native PKCE connectors, which the
-    /// browser build does not compile. These methods stay present for the C ABI but
-    /// report the honest typed-unavailable boundary (step 2 host transport).
-    #[cfg(not(feature = "native"))]
-    pub fn oauth_start(&self, _kind: &str) -> Result<String> {
-        Err(KdError::unavailable(
-            "OAuth sign-in is not available in the web build yet (requires the host transport)",
-        ))
+    /// The OAuth credential attached to a connected provider. A host-side
+    /// connector that makes its own REST calls (the web transport seam) reads
+    /// the access token and refresh token here instead of duplicating them.
+    pub fn provider_credential(&self, provider_id: &str) -> Result<OAuthCredential> {
+        let provider = self.meta.get_provider(provider_id)?.ok_or_else(|| {
+            KdError::not_found(format!("provider {provider_id} is not configured"))
+        })?;
+        if !matches!(
+            provider.kind.as_str(),
+            "google_drive" | "onedrive" | "huawei_drive"
+        ) {
+            return Err(KdError::invalid(format!(
+                "provider {} does not use OAuth",
+                provider.kind
+            )));
+        }
+        let cred_ref = provider.cred_ref.as_deref().ok_or_else(|| {
+            KdError::auth(format!(
+                "provider {} has no credential attached",
+                provider.kind
+            ))
+        })?;
+        load_json::<OAuthCredential>(&*self.creds, cred_ref)?.ok_or_else(|| {
+            KdError::auth(format!(
+                "credential for {} is missing from the store",
+                provider.kind
+            ))
+        })
     }
 
-    #[cfg(not(feature = "native"))]
-    pub fn oauth_complete(&self, _redirect_url: &str) -> Result<()> {
-        Err(KdError::unavailable(
-            "OAuth sign-in is not available in the web build yet (requires the host transport)",
-        ))
+    /// Refresh a connected cloud provider's access token through the same
+    /// transport used for sign-in, and persist the result. Web hosts call this
+    /// when `expires_at` has passed before their REST calls.
+    pub fn refresh_provider_credential(&self, provider_id: &str) -> Result<OAuthCredential> {
+        let provider = self.meta.get_provider(provider_id)?.ok_or_else(|| {
+            KdError::not_found(format!("provider {provider_id} is not configured"))
+        })?;
+        if !matches!(
+            provider.kind.as_str(),
+            "google_drive" | "onedrive" | "huawei_drive"
+        ) {
+            return Err(KdError::invalid(format!(
+                "provider {} does not use OAuth",
+                provider.kind
+            )));
+        }
+        let cred_ref = provider.cred_ref.clone().ok_or_else(|| {
+            KdError::auth(format!(
+                "provider {} has no credential attached",
+                provider.kind
+            ))
+        })?;
+        let credential =
+            load_json::<OAuthCredential>(&*self.creds, &cred_ref)?.ok_or_else(|| {
+                KdError::auth(format!(
+                    "credential for {} is missing from the store",
+                    provider.kind
+                ))
+            })?;
+        let refresh_token = credential.refresh_token.clone().ok_or_else(|| {
+            KdError::auth("the stored credential has no refresh token; re-run the sign-in")
+        })?;
+        // `validate()` requires a parseable redirect URI even though a refresh
+        // request does not send one.
+        let redirect = self.oauth_redirect(&provider.kind);
+        let config = oauth_config(&provider.kind, &credential.client_id, Some(&redirect))?;
+        let transport = self.token_transport()?;
+        let mut refreshed =
+            crate::oauth::refresh_access_token_with(transport.as_ref(), &config, &refresh_token)?;
+        // Google omits `refresh_token` on a refresh response; without carrying
+        // the old one forward, the second refresh would have nothing to send.
+        if refreshed.refresh_token.is_none() {
+            refreshed.refresh_token = Some(refresh_token);
+        }
+        store_json(&*self.creds, &cred_ref, &refreshed)?;
+        Ok(refreshed)
     }
 
     fn require_provider(&self, provider_id: &str) -> Result<ProviderConfig> {

@@ -32,6 +32,22 @@ read or sync flush returns the typed error `KD_E_PROVIDER_UNAVAILABLE` (code 4)
 instead of pretending to work. See
 [`docs/js-lite-wasm-port.md`](../../docs/js-lite-wasm-port.md).
 
+**Cloud sign-in (Google Drive / OneDrive / HUAWEI Drive).** `KdClient.oauth_start(kind)`
+returns the PKCE authorize URL to open, and `oauth_complete(redirectUrl)` exchanges
+the code; the tokens are persisted so a later `connect(kind, …)` attaches them to a
+provider row. The token POST goes through the **synchronous** host HTTP object passed
+to `KdClient.withStorageAndOAuth(kv, blobs, http, { clientIds, redirectUris })` — an
+object with `postForm(url, fields) → { status, body }` (contract in
+`src/host_http.rs`). The cloud REST connector itself stays host-side and is
+registered with the same `attach_transport()` seam as WebDAV; it reads its token
+with `oauth_credential(providerId)` and refreshes it with `oauth_refresh(providerId)`.
+The public OAuth client ids come from `clientIds` (e.g. `{ google_drive: "…" }`) and
+a browser supplies a redirect URI it can actually receive through `redirectUris`
+(the native loopback default is not reachable from a browser); no client secret is
+involved. Residual runtime requirement: a real OAuth app registration per provider
+and a synchronous `fetch`/XHR shim (a worker), neither of which this repo can
+supply.
+
 ## Build
 
 Requires the `wasm32-unknown-unknown` Rust target and a `wasm-bindgen` CLI matching

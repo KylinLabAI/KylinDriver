@@ -5,9 +5,12 @@
 //! full local-first pipeline (put/get/list/delete, the durable queue, LWW, and the
 //! zero-knowledge privacy lock); metadata and content live in memory unless the
 //! host passes persistent stores to `withStorage()`. Remote I/O is host-supplied:
-//! `attach_transport()` registers a synchronous connector object for a WebDAV
-//! provider, so reads, writes and sync flushes reach the host's store. Without a
-//! transport every connector still resolves to the typed-unavailable seam
+//! `attach_transport()` registers a synchronous connector object for a WebDAV or
+//! cloud provider, so reads, writes and sync flushes reach the host's store.
+//! Cloud kinds additionally take a PKCE sign-in through `oauth_start()` /
+//! `oauth_complete()`, which posts to the token endpoint through the synchronous
+//! host HTTP object supplied to `withStorageAndOAuth()`. Without a transport every
+//! connector still resolves to the typed-unavailable seam
 //! (`KD_E_PROVIDER_UNAVAILABLE`). See `docs/js-lite-wasm-port.md`.
 //!
 //! Structured returns are native JS objects (parsed from JSON on the seam); the
@@ -15,10 +18,13 @@
 //! to the other wrappers.
 
 mod host_connector;
+mod host_http;
 mod host_storage;
 
 use host_connector::HostConnector;
+use host_http::HostHttpTransport;
 use host_storage::{HostBlobAdapter, HostKvAdapter};
+use std::collections::HashMap;
 use kylindriver::api::{ClientConfig, ConnectRequest, StorageClient, SyncOptions};
 use kylindriver::error::KdError;
 use kylindriver::model::StatusEvent;
@@ -44,6 +50,35 @@ fn to_js(err: KdError) -> JsValue {
 /// Parse a `serde_json` value into a native JS object for the return seam.
 fn to_js_value(value: serde_json::Value) -> JsValue {
     js_sys::JSON::parse(&value.to_string()).unwrap_or(JsValue::NULL)
+}
+
+/// Serialize the credential for the host connector seam.
+fn credential_to_js(
+    credential: &kylindriver::cred::OAuthCredential,
+) -> Result<JsValue, JsValue> {
+    serde_json::to_value(credential)
+        .map(to_js_value)
+        .map_err(|err| to_js(KdError::internal(err.to_string())))
+}
+
+/// Read a `{ kind: string }` map nested under `key` in the OAuth settings object
+/// passed to `withStorageAndOAuth()`. Missing, `null` or malformed input yields
+/// an empty map, which `oauth_start` then reports as the ordinary "not
+/// configured" error (for client ids) or falls back to the loopback default
+/// (for redirect URIs).
+fn map_from_js(value: &JsValue, key: &str) -> HashMap<String, String> {
+    if value.is_null() || value.is_undefined() {
+        return HashMap::new();
+    }
+    let nested = js_sys::Reflect::get(value, &JsValue::from_str(key)).unwrap_or(JsValue::NULL);
+    if nested.is_null() || nested.is_undefined() {
+        return HashMap::new();
+    }
+    js_sys::JSON::stringify(&nested)
+        .ok()
+        .and_then(|json| json.as_string())
+        .and_then(|json| serde_json::from_str::<HashMap<String, String>>(&json).ok())
+        .unwrap_or_default()
 }
 
 /// The `§4.6` card shape the core's event maps onto: a numeric `kind`
@@ -117,11 +152,38 @@ impl KdClient {
         Ok(KdClient { inner })
     }
 
+    /// Like `withStorage()`, plus the synchronous host HTTP transport and the
+    /// OAuth settings the cloud providers need (plan §9.1 R-03).
+    ///
+    /// `http` is the object documented in `src/host_http.rs`, or `null`/`undefined`
+    /// to keep the typed-unavailable boundary. `oauth` is
+    /// `{ clientIds: { google_drive: "…", onedrive: "…" }, redirectUris: { … } }`;
+    /// a browser must register a public or custom-scheme redirect URI because it
+    /// cannot receive the native loopback callback.
+    #[wasm_bindgen(js_name = withStorageAndOAuth)]
+    pub fn with_storage_and_oauth(
+        kv: JsValue,
+        blobs: JsValue,
+        http: JsValue,
+        oauth: JsValue,
+    ) -> Result<KdClient, JsValue> {
+        let mut config = ClientConfig::new("");
+        config.host_kv = Some(Arc::new(HostKvAdapter::new(kv)));
+        config.blob_store = Some(Arc::new(HostBlobAdapter::new(blobs)));
+        if !http.is_null() && !http.is_undefined() {
+            config.host_http = Some(Arc::new(HostHttpTransport::new(http)));
+        }
+        config.oauth_client_ids = map_from_js(&oauth, "clientIds");
+        config.oauth_redirect_uris = map_from_js(&oauth, "redirectUris");
+        let inner = StorageClient::new(config).map_err(to_js)?;
+        Ok(KdClient { inner })
+    }
+
     /// The compiled-in provider registry, for the `§4.1` chooser. `available` here
-    /// means "connectable in THIS web build", i.e. WebDAV only: the OAuth/cloud
-    /// kinds are backed by `reqwest` connectors that are not compiled for wasm, so
-    /// they are reported `available: false` (greyed in the UI) until the step-2 host
-    /// transport lands. `connect()` is the source of truth for this boundary.
+    /// means "connectable in THIS web build": WebDAV plus the PKCE cloud kinds,
+    /// which connect local-first and reach the host's store through
+    /// `attach_transport()` once the OAuth sign-in succeeds. iCloud stays
+    /// unavailable on the web.
     pub fn providers(&self) -> JsValue {
         let rows: Vec<serde_json::Value> = kylindriver::KINDS
             .iter()
@@ -131,7 +193,7 @@ impl KdClient {
                     "label": k.label,
                     "displayName": k.display_name,
                     "authKind": k.auth_kind,
-                    "available": k.available && k.kind == "webdav",
+                    "available": k.available,
                     "detail": k.detail,
                 })
             })
@@ -139,22 +201,21 @@ impl KdClient {
         to_js_value(json!(rows))
     }
 
-    /// Runtime availability for one kind, honest for the web build: only `webdav`
-    /// can connect here, so every other kind reports `available: false` (see
+    /// Runtime availability for one kind, honest for the web build (see
     /// [`KdClient::providers`]).
     pub fn probe(&self, kind: &str) -> Result<JsValue, JsValue> {
         let info = self.inner.probe(kind).map_err(to_js)?;
         Ok(to_js_value(json!({
             "kind": info.kind,
             "label": info.label,
-            "available": info.available && info.kind == "webdav",
+            "available": info.available,
             "detail": info.detail,
         })))
     }
 
-    /// Generic connect for a chooser pick. In the web build only `webdav`
-    /// persists a provider row (local-first, no live verification); every other
-    /// kind reports the honest typed-unavailable boundary (step 2 host transport).
+    /// Generic connect for a chooser pick. In the web build `webdav` and the
+    /// PKCE cloud kinds persist a provider row (local-first, no live
+    /// verification); iCloud reports the honest typed-unavailable boundary.
     pub fn connect(
         &self,
         kind: &str,
@@ -184,7 +245,8 @@ impl KdClient {
         self.connect("webdav", label, Some(endpoint.into()), Some(username.into()), Some(password.into()))
     }
 
-    /// Attach a synchronous host transport to a connected WebDAV provider.
+    /// Attach a synchronous host transport to a connected provider — WebDAV or
+    /// one of the PKCE cloud kinds (Google Drive, OneDrive, HUAWEI Drive).
     ///
     /// The kernel is blocking by design, so the transport object's methods must
     /// answer synchronously — in a browser that means running the SDK inside a
@@ -202,20 +264,58 @@ impl KdClient {
                     "provider {provider_id} is not configured"
                 )))
             })?;
-        if provider.kind != "webdav" {
+        let kind = provider.kind.as_str();
+        if !matches!(kind, "webdav" | "google_drive" | "onedrive" | "huawei_drive") {
             return Err(to_js(KdError::unsupported(format!(
-                "host transport is wired for webdav first; `{}` needs the OAuth transport",
-                provider.kind
+                "`{kind}` has no host transport seam"
             ))));
         }
         let info = self
             .inner
-            .kind_info("webdav")
-            .ok_or_else(|| to_js(KdError::internal("webdav missing from the registry")))?;
+            .kind_info(kind)
+            .ok_or_else(|| to_js(KdError::internal(format!("{kind} missing from the registry"))))?;
         self.inner
             .sync_engine()
             .register_connector(provider_id, Arc::new(HostConnector::new(info, transport)));
         Ok(())
+    }
+
+    /// Start a PKCE sign-in and return the URL to open (plan §9.1 R-03).
+    ///
+    /// The URL carries the S256 challenge and an unguessable `state`; keep it
+    /// with the pending flow, then call `oauth_complete()` with the redirect URL
+    /// the provider sent back. The client id comes from the `clientIds` object
+    /// passed to `withStorageAndOAuth()`.
+    pub fn oauth_start(&self, kind: &str) -> Result<String, JsValue> {
+        self.inner.oauth_start(kind).map_err(to_js)
+    }
+
+    /// Finish a PKCE sign-in from the provider's redirect URL. The tokens are
+    /// persisted, so a later `connect()` attaches them to the provider row; a
+    /// `state` mismatch is an auth error.
+    pub fn oauth_complete(&self, redirect_url: &str) -> Result<(), JsValue> {
+        self.inner.oauth_complete(redirect_url).map_err(to_js)
+    }
+
+    /// The OAuth credential attached to a connected cloud provider. The host's
+    /// connector reads `access_token` here to authenticate its REST calls.
+    pub fn oauth_credential(&self, provider_id: &str) -> Result<JsValue, JsValue> {
+        let credential = self
+            .inner
+            .provider_credential(provider_id)
+            .map_err(to_js)?;
+        credential_to_js(&credential)
+    }
+
+    /// Refresh a connected cloud provider's access token through the same host
+    /// transport used for sign-in, returning the new credential. Call this when
+    /// `expires_at` has passed.
+    pub fn oauth_refresh(&self, provider_id: &str) -> Result<JsValue, JsValue> {
+        let credential = self
+            .inner
+            .refresh_provider_credential(provider_id)
+            .map_err(to_js)?;
+        credential_to_js(&credential)
     }
 
     /// Store bytes at `uri`. Real in the web build: the content is written to the
