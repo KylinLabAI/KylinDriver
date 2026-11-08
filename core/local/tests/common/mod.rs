@@ -813,10 +813,32 @@ fn kit_param(query: &str, name: &str) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct CloudRecord {
     pub path: String,
+    /// Inline bytes; empty for a record whose bytes live in `KDFilePart`
+    /// records (kept in `CloudState::parts`).
     pub bytes: Vec<u8>,
     pub mtime_ms: i64,
     /// Mirrors CloudKit's `recordChangeTag`.
     pub tag: String,
+    /// `chunked = 1` records keep their bytes in part records, not in `bytes`.
+    pub chunked: bool,
+    pub chunk_size: i64,
+    pub chunk_session: Option<String>,
+    pub chunk_count: i64,
+}
+
+impl CloudRecord {
+    fn inline(path: String, bytes: Vec<u8>, mtime_ms: i64, tag: String) -> CloudRecord {
+        CloudRecord {
+            path,
+            bytes,
+            mtime_ms,
+            tag,
+            chunked: false,
+            chunk_size: 0,
+            chunk_session: None,
+            chunk_count: 0,
+        }
+    }
 }
 
 /// The record name is a pure function of the path, so a write to a known path can
@@ -834,6 +856,12 @@ fn cloud_record_name(path: &str) -> String {
 #[derive(Debug)]
 struct CloudState {
     records: BTreeMap<String, CloudRecord>,
+    /// Acknowledged `writePart` bytes, keyed by `(path, session, part)` — the
+    /// same identity the Swift bridge derives its part record name from. Parts
+    /// are written immediately and stay invisible to `read` until the metadata
+    /// record names their session; a newer session therefore stages beside the
+    /// committed file instead of overwriting it.
+    parts: BTreeMap<(String, String, i64), Vec<u8>>,
     tag_seq: u64,
     last_mtime: i64,
     page_size: usize,
@@ -846,6 +874,7 @@ impl CloudState {
     fn new() -> CloudState {
         CloudState {
             records: BTreeMap::new(),
+            parts: BTreeMap::new(),
             tag_seq: 0,
             last_mtime: 0,
             page_size: 0,
@@ -897,6 +926,33 @@ impl CloudState {
     fn stored(&self, path: &str) -> Option<&CloudRecord> {
         self.records.get(&cloud_record_name(path))
     }
+
+    /// Bytes `read` / `list` report: the committed session's parts for a chunked
+    /// file, inline bytes otherwise.
+    fn size_of(&self, record: &CloudRecord) -> usize {
+        if record.chunked {
+            self.committed_parts(record)
+                .iter()
+                .map(|(_, bytes)| bytes.len())
+                .sum()
+        } else {
+            record.bytes.len()
+        }
+    }
+
+    fn committed_parts<'a>(&'a self, record: &CloudRecord) -> Vec<(i64, &'a Vec<u8>)> {
+        let Some(session) = record.chunk_session.as_deref() else {
+            return Vec::new();
+        };
+        let mut parts: Vec<(i64, &Vec<u8>)> = self
+            .parts
+            .iter()
+            .filter(|((path, part_session, _), _)| path == &record.path && part_session == session)
+            .map(|((_, _, index), bytes)| (*index, bytes))
+            .collect();
+        parts.sort_by_key(|(index, _)| *index);
+        parts
+    }
 }
 
 /// In-memory stand-in for the Swift bridge: it speaks the same JSON request/reply
@@ -947,11 +1003,44 @@ impl FakeCloudKit {
     }
 
     pub fn bytes_of(&self, path: &str) -> Option<Vec<u8>> {
+        let state = self.state.lock().unwrap();
+        state.stored(path).map(|record| {
+            if record.chunked {
+                state
+                    .committed_parts(record)
+                    .iter()
+                    .flat_map(|(_, bytes)| bytes.iter().copied())
+                    .collect()
+            } else {
+                record.bytes.clone()
+            }
+        })
+    }
+
+    /// Committed part count; zero for an inline record.
+    pub fn part_count(&self, path: &str) -> usize {
         self.state
             .lock()
             .unwrap()
             .stored(path)
-            .map(|record| record.bytes.clone())
+            .map(|record| record.chunk_count as usize)
+            .unwrap_or(0)
+    }
+
+    /// Parts written by a session that is not the file's committed one. A live
+    /// overwrite stages here; abort must empty it without touching the file.
+    pub fn uncommitted_parts(&self, path: &str) -> usize {
+        let state = self.state.lock().unwrap();
+        let committed = state
+            .stored(path)
+            .and_then(|record| record.chunk_session.clone());
+        state
+            .parts
+            .keys()
+            .filter(|(part_path, session, _)| {
+                part_path == path && Some(session) != committed.as_ref()
+            })
+            .count()
     }
 
     /// Paths currently held by the container, sorted by record name.
@@ -971,13 +1060,11 @@ impl FakeCloudKit {
         let tag = state.next_tag();
         let mtime_ms = state.next_mtime();
         let name = cloud_record_name(path);
-        let record = CloudRecord {
-            path: path.to_string(),
-            bytes: bytes.to_vec(),
-            mtime_ms,
-            tag,
-        };
+        let record = CloudRecord::inline(path.to_string(), bytes.to_vec(), mtime_ms, tag);
         let marker = CloudState::marker(&record);
+        state
+            .parts
+            .retain(|(part_path, _, _), _| part_path.as_str() != path);
         state.records.insert(name, record);
         marker
     }
@@ -999,7 +1086,36 @@ const KD_CLOUD_INVALID: i32 = 1;
 const KD_CLOUD_NOT_FOUND: i32 = 3;
 const KD_CLOUD_UNAVAILABLE: i32 = 4;
 const KD_CLOUD_STALE: i32 = 7;
+const KD_CLOUD_STORAGE: i32 = 10;
 const KD_CLOUD_UNSUPPORTED: i32 = 11;
+const KD_CLOUD_INTERNAL: i32 = 12;
+
+/// Part limit the real bridge enforces on `writePart`.
+const CLOUD_PART_BYTES: usize = 16 * 1024 * 1024;
+
+fn cloud_chunk_size(record: &CloudRecord) -> i64 {
+    if record.chunked && record.chunk_size > 0 {
+        record.chunk_size
+    } else {
+        CLOUD_PART_BYTES as i64
+    }
+}
+
+fn cloud_expected_count(total: i64, chunk_size: i64) -> i64 {
+    if total <= 0 || chunk_size <= 0 {
+        0
+    } else {
+        (total + chunk_size - 1) / chunk_size
+    }
+}
+
+fn cloud_part_count(state: &CloudState, record: &CloudRecord, chunk_size: i64) -> i64 {
+    if record.chunked {
+        record.chunk_count
+    } else {
+        cloud_expected_count(state.size_of(record) as i64, chunk_size)
+    }
+}
 
 fn cloud_ok(payload: serde_json::Value) -> String {
     let mut object = match payload {
@@ -1044,6 +1160,7 @@ impl CloudKitTransport for FakeCloudKit {
                 .and_then(|value| value.as_str())
                 .map(str::to_string)
         };
+        let number = |key: &str| payload.get(key).and_then(|value| value.as_i64());
 
         if op == "probe" {
             if !state.available {
@@ -1094,7 +1211,7 @@ impl CloudKitTransport for FakeCloudKit {
                     .map(|record| {
                         serde_json::json!({
                             "path": record.path,
-                            "size": record.bytes.len(),
+                            "size": state.size_of(record),
                             "mtimeMs": record.mtime_ms,
                             "marker": CloudState::marker(record),
                         })
@@ -1156,13 +1273,11 @@ impl CloudKitTransport for FakeCloudKit {
                 }
                 let tag = state.next_tag();
                 let mtime_ms = state.next_mtime();
-                let record = CloudRecord {
-                    path,
-                    bytes,
-                    mtime_ms,
-                    tag,
-                };
+                let record = CloudRecord::inline(path.clone(), bytes, mtime_ms, tag);
                 let marker = CloudState::marker(&record);
+                state
+                    .parts
+                    .retain(|(part_path, _, _), _| part_path.as_str() != path);
                 state
                     .records
                     .insert(cloud_record_name(&record.path), record);
@@ -1194,6 +1309,233 @@ impl CloudKitTransport for FakeCloudKit {
                     ));
                 }
                 state.records.remove(&cloud_record_name(&path));
+                state
+                    .parts
+                    .retain(|(part_path, _, _), _| part_path.as_str() != path);
+                Ok(cloud_ok(serde_json::json!({})))
+            }
+            "readBegin" => {
+                let Some(path) = field("path") else {
+                    return Ok(cloud_fail(
+                        KD_CLOUD_INVALID,
+                        "the bridge request is missing 'path'",
+                    ));
+                };
+                let Some(record) = state.stored(&path).cloned() else {
+                    return Ok(cloud_fail(
+                        KD_CLOUD_NOT_FOUND,
+                        &format!("{path}: no such record"),
+                    ));
+                };
+                let chunk_size = cloud_chunk_size(&record);
+                let size = state.size_of(&record) as i64;
+                let count = cloud_part_count(&state, &record, chunk_size);
+                Ok(cloud_ok(serde_json::json!({
+                    "size": size,
+                    "chunked": record.chunked,
+                    "count": count,
+                    "chunkSize": chunk_size,
+                    "marker": CloudState::marker(&record),
+                })))
+            }
+            "readPart" => {
+                let (Some(path), Some(part)) = (field("path"), number("part")) else {
+                    return Ok(cloud_fail(KD_CLOUD_INVALID, "bad readPart request"));
+                };
+                let Some(record) = state.stored(&path).cloned() else {
+                    return Ok(cloud_fail(
+                        KD_CLOUD_NOT_FOUND,
+                        &format!("{path}: no such record"),
+                    ));
+                };
+                let chunk_size = cloud_chunk_size(&record);
+                let count = cloud_part_count(&state, &record, chunk_size);
+                if part < 0 || part >= count {
+                    return Ok(cloud_fail(
+                        KD_CLOUD_INVALID,
+                        &format!("{path}: part {part} is outside 0..<{count}"),
+                    ));
+                }
+                if record.chunked {
+                    // Only the committed session's parts are file content; a
+                    // staging overwrite lives under its own session key.
+                    let Some(session) = record.chunk_session.as_deref() else {
+                        return Ok(cloud_fail(
+                            KD_CLOUD_STORAGE,
+                            &format!("{path}: the metadata names no upload session"),
+                        ));
+                    };
+                    match state.parts.get(&(path.clone(), session.to_string(), part)) {
+                        Some(bytes) => Ok(cloud_ok(serde_json::json!({
+                            "data": BASE64.encode(bytes),
+                        }))),
+                        None => Ok(cloud_fail(
+                            KD_CLOUD_STORAGE,
+                            &format!("{path}: part {part} is missing from the committed upload"),
+                        )),
+                    }
+                } else {
+                    let start = (part * chunk_size) as usize;
+                    let end = ((part + 1) * chunk_size).min(record.bytes.len() as i64) as usize;
+                    Ok(cloud_ok(serde_json::json!({
+                        "data": BASE64.encode(&record.bytes[start..end]),
+                    })))
+                }
+            }
+            "writeBegin" => {
+                let (Some(path), Some(total), Some(count), Some(chunk_size)) = (
+                    field("path"),
+                    number("total"),
+                    number("count"),
+                    number("chunkSize"),
+                ) else {
+                    return Ok(cloud_fail(KD_CLOUD_INVALID, "bad writeBegin request"));
+                };
+                if total <= 0 || chunk_size <= 0 || count != cloud_expected_count(total, chunk_size)
+                {
+                    return Ok(cloud_fail(
+                        KD_CLOUD_INVALID,
+                        &format!("{path}: {total} bytes do not fit {count} parts of {chunk_size}"),
+                    ));
+                }
+                if let Some(expect) = field("expect") {
+                    match state.stored(&path).map(|record| record.tag.clone()) {
+                        None => {
+                            return Ok(cloud_fail(
+                                KD_CLOUD_STALE,
+                                &format!("{path}: the record no longer exists"),
+                            ))
+                        }
+                        Some(tag) if CloudState::change_tag(&expect) != tag => {
+                            return Ok(cloud_fail(
+                                KD_CLOUD_STALE,
+                                &format!("{path}: the record changed on another device"),
+                            ))
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let session = format!("session-{}", state.next_tag());
+                Ok(cloud_ok(serde_json::json!({"session": session})))
+            }
+            "writePart" => {
+                let (Some(path), Some(session), Some(part)) =
+                    (field("path"), field("session"), number("part"))
+                else {
+                    return Ok(cloud_fail(KD_CLOUD_INVALID, "bad writePart request"));
+                };
+                let Ok(bytes) = BASE64.decode(field("data").unwrap_or_default().as_bytes()) else {
+                    return Ok(cloud_fail(
+                        KD_CLOUD_INVALID,
+                        &format!("{path}: bad part content"),
+                    ));
+                };
+                if part < 0 || session.is_empty() || bytes.len() > CLOUD_PART_BYTES {
+                    return Ok(cloud_fail(KD_CLOUD_INVALID, "bad writePart request"));
+                }
+                // The real bridge writes the part record immediately, named by
+                // (path, session, part), so a staging overwrite cannot replace
+                // the committed file's parts.
+                state.parts.insert((path, session, part), bytes);
+                Ok(cloud_ok(serde_json::json!({})))
+            }
+            "writeCommit" => {
+                let (Some(path), Some(session), Some(count), Some(total), Some(chunk_size)) = (
+                    field("path"),
+                    field("session"),
+                    number("count"),
+                    number("total"),
+                    number("chunkSize"),
+                ) else {
+                    return Ok(cloud_fail(KD_CLOUD_INVALID, "bad writeCommit request"));
+                };
+                if count <= 0
+                    || total <= 0
+                    || chunk_size <= 0
+                    || count != cloud_expected_count(total, chunk_size)
+                {
+                    return Ok(cloud_fail(
+                        KD_CLOUD_INVALID,
+                        &format!("{path}: {total} bytes do not fit {count} parts of {chunk_size}"),
+                    ));
+                }
+                if let Some(expect) = field("expect") {
+                    match state.stored(&path).map(|record| record.tag.clone()) {
+                        None => {
+                            return Ok(cloud_fail(
+                                KD_CLOUD_STALE,
+                                &format!("{path}: the record no longer exists"),
+                            ))
+                        }
+                        Some(tag) if CloudState::change_tag(&expect) != tag => {
+                            return Ok(cloud_fail(
+                                KD_CLOUD_STALE,
+                                &format!("{path}: the record changed on another device"),
+                            ))
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let name = cloud_record_name(&path);
+                let mut assembled = 0usize;
+                for index in 0..count {
+                    let Some(bytes) = state.parts.get(&(path.clone(), session.clone(), index))
+                    else {
+                        return Ok(cloud_fail(
+                            KD_CLOUD_INTERNAL,
+                            &format!(
+                                "{path}: part {index} of this upload is missing; restart the upload"
+                            ),
+                        ));
+                    };
+                    assembled += bytes.len();
+                }
+                if assembled as i64 != total {
+                    return Ok(cloud_fail(
+                        KD_CLOUD_INTERNAL,
+                        &format!("{path}: parts assemble {assembled} of {total} bytes"),
+                    ));
+                }
+                let tag = state.next_tag();
+                let mtime_ms = state.next_mtime();
+                let record = CloudRecord {
+                    path: path.clone(),
+                    bytes: Vec::new(),
+                    mtime_ms,
+                    tag,
+                    chunked: true,
+                    chunk_size,
+                    chunk_session: Some(session.clone()),
+                    chunk_count: count,
+                };
+                let marker = CloudState::marker(&record);
+                // This session is the file's bytes now. Parts of a superseded
+                // session are unreachable garbage and are dropped, mirroring the
+                // bridge's best-effort cleanup.
+                state.parts.retain(|(part_path, part_session, _), _| {
+                    part_path != &path || part_session == &session
+                });
+                state.records.insert(name, record);
+                Ok(cloud_ok(serde_json::json!({"marker": marker})))
+            }
+            "writeAbort" => {
+                let (Some(path), Some(session)) = (field("path"), field("session")) else {
+                    return Ok(cloud_fail(KD_CLOUD_INVALID, "bad writeAbort request"));
+                };
+                // A session that is already committed owns the live bytes: a
+                // caller retrying an upload whose commit ack was lost may abort
+                // the very session that succeeded.
+                if state
+                    .stored(&path)
+                    .filter(|record| record.chunked)
+                    .and_then(|record| record.chunk_session.as_deref())
+                    == Some(session.as_str())
+                {
+                    return Ok(cloud_ok(serde_json::json!({})));
+                }
+                state.parts.retain(|(part_path, part_session, _), _| {
+                    part_path != &path || part_session.as_str() != session
+                });
                 Ok(cloud_ok(serde_json::json!({})))
             }
             other => Ok(cloud_fail(

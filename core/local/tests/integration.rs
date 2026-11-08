@@ -1249,13 +1249,174 @@ fn icloud_connector_drives_the_bridge_protocol() {
     connector.delete("notes/a.txt", Some(&next)).unwrap();
 
     // One bridge call per operation, in order — the boundary is not batched.
+    // Reads plan their geometry first (`readBegin`) and then fetch the inline
+    // body, which is one extra round trip for a file inside the inline limit.
     assert_eq!(
         bridge.ops(),
         vec![
-            "probe", "write", "read", "list", "write", "read", "write", "delete", "delete", "read",
-            "delete", "delete"
+            "probe",
+            "write",
+            "readBegin",
+            "read",
+            "list",
+            "write",
+            "readBegin",
+            "read",
+            "write",
+            "delete",
+            "delete",
+            "readBegin",
+            "delete",
+            "delete"
         ]
     );
+}
+
+#[test]
+fn icloud_chunked_upload_is_resumable_and_publishes_parts() {
+    let bridge = Arc::new(FakeCloudKit::new());
+    // A small part size exercises multi-part geometry without 16 MiB bodies.
+    let connector = ICloudConnector::with_transport_and_chunk_size(bridge.clone(), 4);
+    let body = b"0123456789";
+
+    let session = connector
+        .begin_chunked("big/blob.bin", body.len() as u64, None)
+        .unwrap();
+    assert_eq!(session.total_parts, 3);
+    assert_eq!(session.chunk_size, 4);
+    assert!(
+        !session.session_ref.is_empty(),
+        "the bridge mints the upload session token"
+    );
+
+    // Replaying an acknowledged part rewrites the same part record; a resumed
+    // manifest may legitimately replay the last part it saw acknowledged.
+    connector.write_chunk(&session, 0, &body[0..4]).unwrap();
+    connector.write_chunk(&session, 0, &body[0..4]).unwrap();
+    connector.write_chunk(&session, 1, &body[4..8]).unwrap();
+
+    // A commit before every part landed must be refused, never published as a
+    // truncated file.
+    assert_eq!(
+        connector.finish_chunked(&session, None).unwrap_err().code,
+        KdCode::Internal
+    );
+
+    connector.write_chunk(&session, 2, &body[8..10]).unwrap();
+    let marker = connector.finish_chunked(&session, None).unwrap().unwrap();
+    assert_eq!(marker, bridge.marker_of("big/blob.bin").unwrap());
+    assert_eq!(bridge.part_count("big/blob.bin"), 3);
+    assert_eq!(
+        bridge.uncommitted_parts("big/blob.bin"),
+        0,
+        "commit leaves no staging parts"
+    );
+
+    // Reads reassemble the file from bounded `readPart` replies.
+    assert_eq!(connector.read("big/blob.bin").unwrap(), body);
+    let page = connector.list("big", None).unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].size, 10);
+    assert_eq!(page.entries[0].marker.as_deref(), Some(marker.as_str()));
+
+    // An inline overwrite leaves part storage behind as garbage-free inline bytes.
+    connector.write("big/blob.bin", b"x", None).unwrap();
+    assert_eq!(bridge.part_count("big/blob.bin"), 0);
+    assert_eq!(connector.read("big/blob.bin").unwrap(), b"x");
+
+    connector.delete("big/blob.bin", None).unwrap();
+    assert!(bridge.bytes_of("big/blob.bin").is_none());
+    assert_eq!(bridge.uncommitted_parts("big/blob.bin"), 0);
+}
+
+#[test]
+fn icloud_chunked_abort_drops_staged_parts() {
+    let bridge = Arc::new(FakeCloudKit::new());
+    let connector = ICloudConnector::with_transport_and_chunk_size(bridge.clone(), 4);
+    let session = connector.begin_chunked("big/staged.bin", 8, None).unwrap();
+    connector.write_chunk(&session, 0, b"abcd").unwrap();
+    assert_eq!(bridge.uncommitted_parts("big/staged.bin"), 1);
+
+    connector.abort_chunked(&session).unwrap();
+    assert_eq!(bridge.uncommitted_parts("big/staged.bin"), 0);
+    // Aborting twice is safe: the requested end state (no staging parts) holds.
+    connector.abort_chunked(&session).unwrap();
+    assert!(bridge.paths().is_empty(), "abort publishes no record");
+}
+
+#[test]
+fn icloud_aborted_overwrite_keeps_the_committed_file_intact() {
+    let bridge = Arc::new(FakeCloudKit::new());
+    let connector = ICloudConnector::with_transport_and_chunk_size(bridge.clone(), 4);
+    // Baseline is itself a chunked file, so an overwrite that reused part record
+    // names would clobber the committed bytes in place.
+    let baseline = connector.begin_chunked("big/blob.bin", 8, None).unwrap();
+    connector.write_chunk(&baseline, 0, b"abcd").unwrap();
+    connector.write_chunk(&baseline, 1, b"efgh").unwrap();
+    connector.finish_chunked(&baseline, None).unwrap();
+
+    // A live overwrite stages parts under its own session, beside the committed
+    // file rather than on top of it.
+    let marker = bridge.marker_of("big/blob.bin").unwrap();
+    let session = connector
+        .begin_chunked("big/blob.bin", 8, Some(&marker))
+        .unwrap();
+    connector.write_chunk(&session, 0, b"WXYZ").unwrap();
+    assert_eq!(
+        connector.read("big/blob.bin").unwrap(),
+        b"abcdefgh",
+        "the committed version stays readable while the overwrite is staged"
+    );
+
+    // Aborting the overwrite must not delete the live file's bytes.
+    connector.abort_chunked(&session).unwrap();
+    assert_eq!(connector.read("big/blob.bin").unwrap(), b"abcdefgh");
+    assert_eq!(bridge.uncommitted_parts("big/blob.bin"), 0);
+    assert_eq!(bridge.part_count("big/blob.bin"), 2);
+}
+
+#[test]
+fn icloud_abort_of_a_committed_session_is_a_no_op() {
+    let bridge = Arc::new(FakeCloudKit::new());
+    let connector = ICloudConnector::with_transport_and_chunk_size(bridge.clone(), 4);
+    let session = connector.begin_chunked("big/blob.bin", 8, None).unwrap();
+    connector.write_chunk(&session, 0, b"abcd").unwrap();
+    connector.write_chunk(&session, 1, b"efgh").unwrap();
+    connector.finish_chunked(&session, None).unwrap();
+
+    // `upload_chunked(restart = true)` aborts the session it resumes, which may
+    // be the session whose commit already landed.
+    connector.abort_chunked(&session).unwrap();
+    assert_eq!(connector.read("big/blob.bin").unwrap(), b"abcdefgh");
+    assert_eq!(bridge.part_count("big/blob.bin"), 2);
+}
+
+#[test]
+fn icloud_chunked_begin_honours_the_version_guard() {
+    let bridge = Arc::new(FakeCloudKit::new());
+    let connector = ICloudConnector::with_transport_and_chunk_size(bridge.clone(), 4);
+    let marker = connector
+        .write("big/blob.bin", b"old", None)
+        .unwrap()
+        .unwrap();
+
+    let stale = connector
+        .begin_chunked("big/blob.bin", 8, Some("1|nosuchtag"))
+        .unwrap_err();
+    assert_eq!(stale.code, KdCode::Stale);
+    assert_eq!(connector.read("big/blob.bin").unwrap(), b"old");
+
+    let session = connector
+        .begin_chunked("big/blob.bin", 8, Some(&marker))
+        .unwrap();
+    connector.write_chunk(&session, 0, b"abcd").unwrap();
+    connector.write_chunk(&session, 1, b"efgh").unwrap();
+    let next = connector
+        .finish_chunked(&session, Some(&marker))
+        .unwrap()
+        .unwrap();
+    assert_ne!(next, marker);
+    assert_eq!(connector.read("big/blob.bin").unwrap(), b"abcdefgh");
 }
 
 #[test]
