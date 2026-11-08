@@ -148,6 +148,12 @@ jobs:
     if: contains(github.event.inputs.RELEASE_TAG, '-rc')
     needs: test
     runs-on: ${{ matrix.os }}
+    env:
+      # `core/native/icloud` links a Swift/CloudKit bridge on Apple hosts only, so
+      # the Apple rows stage a bridged slice and the other rows stay empty
+      # (build.py refuses the feature off Apple anyway). This is the compile gate
+      # for the bridge: the RC arc ships these slices.
+      KYLINDRIVER_CARGO_FEATURES: ${{ (startsWith(matrix.platform, 'darwin') || startsWith(matrix.platform, 'ios')) && 'icloud-bridge' || '' }}
     strategy:
       fail-fast: false
       matrix:

@@ -77,6 +77,11 @@ steps:
       # the script defaults to `all`, and under `--strict` an absent toolchain is FATAL.
       # The union across the two builders covers every binding the repo declares.
       - python3 "$SCRIPT" test --lang rust,dart,swift,kotlin,node,js-lite,python,go --version "$TAG" --strict
+      # Apple cores ship the iCloud bridge (`core/native/icloud`): build.py links
+      # the Swift/CloudKit object only when this feature is on, and it refuses the
+      # feature anywhere but an Apple host. Exported after `test` on purpose: the
+      # wrapper samples stay unbridged, only the delivered slices carry it.
+      - export KYLINDRIVER_CARGO_FEATURES=icloud-bridge
       # darwin-arm64: the native core PLUS every `-any` binding (platform-independent;
       # `package` copies each into the single delivery staging root build/dist/).
       - python3 "$SCRIPT" build --platform darwin-arm64 --lang rust,dart,swift,kotlin,node,js-lite,python,go --version "$TAG" --allow-cross --strict
@@ -89,6 +94,8 @@ steps:
       # ios-arm64: staticlib slice, cross-built from this macOS agent.
       - python3 "$SCRIPT" build --platform ios-arm64 --lang rust --version "$TAG" --allow-cross --strict
       - python3 "$SCRIPT" package --platform ios-arm64 --version "$TAG" --allow-cross --strict
+      # The bridge is an Apple-only feature; drop it so the android slice stays clean.
+      - unset KYLINDRIVER_CARGO_FEATURES
       # android-arm64: NDK. build.py HARD-FAILS without cargo-ndk + ANDROID_NDK_HOME, so
       # provision both (ANDROID_NDK_HOME comes from `environment:` — never a ~/$HOME lookup).
       - cargo ndk --version >/dev/null 2>&1 || cargo install cargo-ndk

@@ -1174,9 +1174,11 @@ def _rust_build(base, platform_slug, config, allow_cross=False):
         cmd.append("--release")
     if features:
         if ICLOUD_BRIDGE_FEATURE in features:
-            if not platform_slug.startswith("darwin"):
+            # build.rs links the Swift/CloudKit object for `target_os = macos` and
+            # `target_os = ios`, so both Apple platform families may carry it.
+            if not platform_slug.startswith(("darwin", "ios")):
                 fail("the iCloud bridge links a Swift/CloudKit bridge and is only "
-                     "available on Apple hosts")
+                     "available on Apple hosts (darwin-* and ios-*)")
             if shutil.which("swiftc") is None:
                 fail("the iCloud bridge needs swiftc; install the Xcode command line tools")
         cmd += ["--features", features]
