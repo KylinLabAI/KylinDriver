@@ -11,7 +11,7 @@ use crate::connector::huawei::{huawei_client_id, huawei_oauth_config, HuaweiDriv
 use crate::connector::icloud::{ICloudConnector, ICLOUD_LABEL};
 #[cfg(feature = "native")]
 use crate::connector::webdav::WebDavConnector;
-use crate::connector::{kind_info, require_kind, runtime_probe, Connector, KindInfo};
+use crate::connector::{chunk_range, kind_info, require_kind, runtime_probe, Connector, KindInfo};
 #[cfg(feature = "native")]
 use crate::content::FsBlobStore;
 #[cfg(not(feature = "native"))]
@@ -36,6 +36,7 @@ use crate::vault::{new_salt, Vault};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -1072,9 +1073,150 @@ impl StorageClient {
         self.sync.connector_for(provider_id)
     }
 
+    /// Upload `data` through the connector's resumable chunk contract (R-14).
+    ///
+    /// The cursor is persisted in `ChunkManifest`: if the process dies mid-way,
+    /// calling this again with the same `uri` **and the same bytes** resumes at
+    /// the first part the provider did not acknowledge. The manifest carries a
+    /// SHA-256 of the body, so a resume with different content starts over
+    /// instead of splicing old parts onto new bytes. `restart` discards the
+    /// cursor and opens a new session (use it once a provider reports its
+    /// session expired). Empty bodies and non-chunked providers surface a typed
+    /// error — use `write` for those.
+    pub fn upload_chunked(
+        &self,
+        provider_id: &str,
+        uri: &str,
+        data: &[u8],
+        restart: bool,
+    ) -> Result<Option<String>> {
+        let path = normalize_path(uri)?;
+        self.require_provider(provider_id)?;
+        let connector = self.sync.connector_for(provider_id)?;
+        if data.is_empty() {
+            return Err(KdError::invalid(
+                "chunked upload requires a non-empty body; use write for empty files",
+            ));
+        }
+        let fingerprint = content_fingerprint(data);
+        // Reuse the record's last remote marker as the optimistic precondition so
+        // a chunked upload cannot blindly overwrite a version a peer changed.
+        let expect = self
+            .meta
+            .get_record(provider_id, &path)?
+            .and_then(|record| record.remote_marker);
+
+        let existing = self.meta.chunk_get(provider_id, &path)?;
+        let resumable = match &existing {
+            Some(manifest)
+                if !restart
+                    && manifest.session_ref.is_some()
+                    && manifest.total_size == data.len() as i64
+                    && manifest.content_hash.as_deref() == Some(fingerprint.as_str()) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if !resumable {
+            // Drop the previous session before opening a new one so a restart
+            // cannot leak provider sessions or staged parts.
+            if let Some(old) = &existing {
+                if let Some(reference) = old.session_ref.as_deref() {
+                    let old_session = ChunkSession {
+                        path: path.clone(),
+                        session_ref: reference.to_string(),
+                        chunk_size: old.chunk_size,
+                        total_parts: old.total_parts,
+                        total_size: old.total_size,
+                    };
+                    let _ = connector.abort_chunked(&old_session);
+                }
+            }
+        }
+
+        let mut manifest = match existing {
+            Some(existing) if resumable => existing,
+            _ => {
+                let opened =
+                    connector.begin_chunked(&path, data.len() as u64, expect.as_deref())?;
+                let fresh = ChunkManifest {
+                    provider_id: provider_id.to_string(),
+                    path: path.clone(),
+                    total_size: opened.total_size,
+                    chunk_size: opened.chunk_size,
+                    total_parts: opened.total_parts,
+                    cursor: 0,
+                    session_ref: Some(opened.session_ref.clone()),
+                    content_hash: Some(fingerprint),
+                    updated_at: now_ms(),
+                };
+                self.meta.chunk_set(&fresh)?;
+                fresh
+            }
+        };
+
+        let session = ChunkSession {
+            path: path.clone(),
+            session_ref: manifest.session_ref.clone().unwrap_or_default(),
+            chunk_size: manifest.chunk_size,
+            total_parts: manifest.total_parts,
+            total_size: manifest.total_size,
+        };
+        // A manifest row is provider-maintained; reject one whose geometry does
+        // not match its own total instead of slicing `data` out of bounds.
+        if session.chunk_size <= 0
+            || session.total_parts <= 0
+            || (session.total_parts - 1) * session.chunk_size >= session.total_size
+            || manifest.cursor < 0
+            || manifest.cursor > session.total_parts
+        {
+            return Err(KdError::storage(format!(
+                "{path}: corrupt chunk manifest; retry with restart"
+            )));
+        }
+        // A manifest whose cursor already reached the end means every part was
+        // acknowledged and only the commit acknowledgement was lost. Replay the
+        // commit unconditionally: the provider has nothing left to write, and a
+        // strict precondition would report our own commit as a peer conflict.
+        let replaying = manifest.session_ref.is_some() && manifest.cursor >= session.total_parts;
+        for part in manifest.cursor..session.total_parts {
+            let (start, end) = chunk_range(&session, part)?;
+            connector.write_chunk(&session, part, &data[start as usize..end as usize])?;
+            manifest.cursor = part + 1;
+            manifest.updated_at = now_ms();
+            self.meta.chunk_set(&manifest)?;
+        }
+
+        let finish_expect = if replaying { None } else { expect.as_deref() };
+        let marker = connector.finish_chunked(&session, finish_expect)?;
+        if let Some(marker) = marker.as_deref() {
+            if let Some(mut record) = self.meta.get_record(provider_id, &path)? {
+                record.remote_marker = Some(marker.to_string());
+                record.remote_mtime = Some(now_ms());
+                record.last_sync_at = Some(now_ms());
+                record.state = STATE_CLEAN.to_string();
+                self.meta.upsert_record(&record)?;
+            }
+        }
+        // Mark the row complete so the next upload opens a fresh session
+        // instead of replaying one that is already committed.
+        manifest.cursor = session.total_parts;
+        manifest.session_ref = None;
+        manifest.updated_at = now_ms();
+        self.meta.chunk_set(&manifest)?;
+        Ok(marker)
+    }
+
     pub fn kind_info(&self, kind: &str) -> Option<&'static KindInfo> {
         kind_info(kind)
     }
+}
+
+/// Stable fingerprint for a resumable upload body (base64url SHA-256).
+pub fn content_fingerprint(data: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(data))
 }
 
 #[cfg(test)]

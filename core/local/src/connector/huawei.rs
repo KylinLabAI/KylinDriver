@@ -13,9 +13,11 @@
 //! remote change is indistinguishable from a content change.
 
 use crate::connector::cloud::{OAuthClientConfig, DEFAULT_REDIRECT_URI};
-use crate::connector::{Connector, KindInfo};
+use crate::connector::{
+    chunk_plan, chunk_range, is_staging_path, staged_part_path, ChunkSession, Connector, KindInfo,
+};
 use crate::error::{KdError, Result};
-use crate::model::{ChunkSession, Page, ProbeInfo, RemoteEntry};
+use crate::model::{Page, ProbeInfo, RemoteEntry};
 use reqwest::blocking::Client;
 use reqwest::StatusCode;
 use serde::Deserialize;
@@ -27,6 +29,10 @@ pub const HUAWEI_TOKEN: &str = "https://accounts.huawei.com/oauth2/v3/token";
 pub const HUAWEI_SCOPE: &str = "https://www.huawei.com/auth/drive";
 pub const HUAWEI_DRIVE_API: &str = "https://drive.cloud.huawei.com/api/drive/v1";
 pub const HUAWEI_FOLDER_MIME: &str = "application/vnd.huawei.drive.folder";
+
+/// Drive Kit v1 documents only whole-object `form=content` uploads, so chunked
+/// uploads stage each part as a sibling file and commit with one final upload.
+const HUAWEI_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 
 /// Fields requested from every Drive Kit metadata call.
 const FIELDS: &str = "id,fileName,mimeType,size,version,etag";
@@ -395,6 +401,10 @@ impl Connector for HuaweiDriveConnector {
                 } else {
                     format!("{prefix_clean}/{name}")
                 };
+                // The staging tree is internal bookkeeping; hide it from callers.
+                if is_staging_path(&path) {
+                    return None;
+                }
                 Some(RemoteEntry {
                     path,
                     marker: file.marker(),
@@ -496,11 +506,120 @@ impl Connector for HuaweiDriveConnector {
         Ok(())
     }
 
-    fn begin_chunked(&self, path: &str, total: u64) -> Result<ChunkSession> {
-        let _ = (path, total);
-        Err(KdError::unsupported(
-            "resumable HUAWEI Drive uploads are not implemented yet",
-        ))
+    fn begin_chunked(&self, path: &str, total: u64, _expect: Option<&str>) -> Result<ChunkSession> {
+        let parent_path = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        if path.rsplit('/').next().unwrap_or(path).is_empty() {
+            return Err(KdError::invalid("HUAWEI Drive path has no file name"));
+        }
+        // Fail early when the parent collection cannot be resolved or created.
+        let parent = self
+            .resolve(parent_path, true)?
+            .ok_or_else(|| KdError::not_found("parent folder could not be resolved"))?;
+        if !parent.is_dir() {
+            return Err(KdError::invalid(format!(
+                "{parent_path}: a file already uses this path"
+            )));
+        }
+        let mut session = chunk_plan(path, total, HUAWEI_CHUNK_SIZE)?;
+        session.session_ref = format!("staged:{}", session.total_parts);
+        Ok(session)
+    }
+
+    fn write_chunk(&self, session: &ChunkSession, part: i64, bytes: &[u8]) -> Result<()> {
+        let (start, end) = chunk_range(session, part)?;
+        if bytes.len() as u64 != end - start {
+            return Err(KdError::invalid(format!(
+                "{}: part {part} expected {} bytes, got {}",
+                session.path,
+                end - start,
+                bytes.len()
+            )));
+        }
+        let part_path = staged_part_path(&session.path, part);
+        let parent_path = part_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let part_name = part_path.rsplit('/').next().unwrap_or("");
+        let parent = self
+            .resolve(parent_path, true)?
+            .ok_or_else(|| KdError::not_found("parent folder could not be resolved"))?;
+        let id = match self.find_child(&parent.id, part_name)? {
+            Some(file) => file.id,
+            None => self.create_file(&parent.id, part_name)?.id,
+        };
+        self.upload(&id, bytes, None)
+    }
+
+    fn finish_chunked(
+        &self,
+        session: &ChunkSession,
+        expect: Option<&str>,
+    ) -> Result<Option<String>> {
+        let mut assembled = Vec::with_capacity(session.total_size as usize);
+        for part in 0..session.total_parts {
+            let (start, end) = chunk_range(session, part)?;
+            let part_path = staged_part_path(&session.path, part);
+            let bytes = match self.read(&part_path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.code == crate::error::KdCode::NotFound => {
+                    // A crash between the commit and the manifest update leaves
+                    // the target already written but its staging parts gone.
+                    // Treat a byte-complete target as a successful commit instead
+                    // of failing forever on every retry.
+                    if let Some(file) = self.resolve(&session.path, false)? {
+                        if file.size.is_some_and(|size| size == session.total_size) {
+                            return Ok(file.marker());
+                        }
+                    }
+                    return Err(KdError::network(format!(
+                        "{}: missing staged part {part}; resume the upload",
+                        session.path
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
+            if bytes.len() as u64 != end - start {
+                return Err(KdError::network(format!(
+                    "{}: staged part {part} has {} of {} bytes",
+                    session.path,
+                    bytes.len(),
+                    end - start
+                )));
+            }
+            assembled.extend_from_slice(&bytes);
+        }
+        if assembled.len() as u64 != session.total_size as u64 {
+            return Err(KdError::network(format!(
+                "{}: assembled {} of {} bytes",
+                session.path,
+                assembled.len(),
+                session.total_size
+            )));
+        }
+        let marker = match self.write(&session.path, &assembled, expect) {
+            Ok(marker) => marker,
+            Err(err) if err.code == crate::error::KdCode::Stale => {
+                // A crash after a successful commit but before the manifest was
+                // cleared replays this finish with the pre-commit marker. If the
+                // target already holds exactly the bytes we assembled, the commit
+                // is ours; otherwise this is a real conflict.
+                if let Ok(written) = self.read(&session.path) {
+                    if written == assembled {
+                        let file = self.resolve(&session.path, false)?;
+                        return Ok(file.and_then(|file| file.marker()));
+                    }
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        self.abort_chunked(session)?;
+        Ok(marker)
+    }
+
+    fn abort_chunked(&self, session: &ChunkSession) -> Result<()> {
+        for part in 0..session.total_parts {
+            let _ = self.delete(&staged_part_path(&session.path, part), None);
+        }
+        Ok(())
     }
 }
 
