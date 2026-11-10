@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "case_set": "v1",
+  "abi_major": 1,
+  "description": "Shared deterministic C01-C09 regression baseline for every consumer app. Expected values are reviewed fixed literals, never computed by reimplementing core logic.",
+  "pinned_version": "v0.1.0-rc1",
+  "cases": [
+    {
+      "id": "C01",
+      "name": "create_version_last_error",
+      "mode": "normal",
+      "api": ["kd_client_new", "kd_version", "kd_error_message", "kd_client_free"],
+      "expected": {"ok": true, "error_code": 0, "value": "0x00000100"}
+    },
+    {
+      "id": "C02",
+      "name": "put_get_happy_path",
+      "mode": "normal",
+      "api": ["kd_put", "kd_get"],
+      "input": {"path": "notes/hello.txt", "payload_utf8": "hello KylinDriver\n"},
+      "expected": {"ok": true, "error_code": 0, "value": "hello KylinDriver\n"}
+    },
+    {
+      "id": "C03",
+      "name": "utf8_round_trip",
+      "mode": "normal",
+      "api": ["kd_put", "kd_get"],
+      "note": "The app passes an explicit byte length; adding that parameter to the C ABI is a deferred breaking change (Part 4), so the wrapper derives it today.",
+      "input": {"path": "文档/邮件.txt", "payload_utf8": "你好，KylinDriver ✓\n"},
+      "expected": {"ok": true, "error_code": 0, "value": "你好，KylinDriver ✓\n"}
+    },
+    {
+      "id": "C04",
+      "name": "byte_buffer_boundaries",
+      "mode": "normal",
+      "api": ["kd_put", "kd_get"],
+      "input": {"sizes": [0, 1, 16, 64]},
+      "expected": {"ok": true, "error_code": 0, "value": "0:0|1:1|16:16|64:64"}
+    },
+    {
+      "id": "C05",
+      "name": "invalid_argument_error_mapping",
+      "mode": "normal",
+      "api": ["kd_put", "kd_error_message"],
+      "input": {"path": ""},
+      "expected": {"ok": true, "error_code": 1, "value": "non-empty error message"}
+    },
+    {
+      "id": "C06",
+      "name": "create_use_destroy_loop",
+      "mode": "normal",
+      "api": ["kd_client_new", "kd_put", "kd_get", "kd_client_free"],
+      "input": {"iterations": 100},
+      "expected": {"ok": true, "error_code": 0, "value": "100/100"}
+    },
+    {
+      "id": "C07",
+      "name": "threading_convention",
+      "mode": "normal",
+      "api": ["kd_client_new", "kd_client_free"],
+      "note": "Handles are not declared Send in the shipped header; publishing the threading rule is a deferred ABI documentation change (Part 4).",
+      "input": {"callers": 2},
+      "expected": {"ok": true, "error_code": 0, "value": "single-thread-only"}
+    },
+    {
+      "id": "C08",
+      "name": "no_fallback_negative_missing_library",
+      "mode": "negative-missing-lib",
+      "api": ["kd_client_new"],
+      "expected": {"ok": true, "error_code": 0, "value": "hard-load-error"}
+    },
+    {
+      "id": "C09",
+      "name": "report_loaded_version_matches_the_committed_pin",
+      "mode": "normal",
+      "api": ["kd_version"],
+      "note": "The two-pin variant needs two separate consumer checkouts, each with its own declaration and lock; it is a follow-up, not expressible with one committed pin.",
+      "input": {"pin": "v0.1.0-rc1"},
+      "expected": {"ok": true, "error_code": 0, "value": "v0.1.0-rc1"}
+    }
+  ]
+}

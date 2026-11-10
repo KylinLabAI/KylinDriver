@@ -296,6 +296,12 @@ CASE_LIST = REPO_ROOT / "test" / "case_lists" / "core.json"
 CORE_TESTS = REPO_ROOT / "test" / "core"
 WRAPPER_TESTS = REPO_ROOT / "test" / "wrappers"
 E2E_TESTS = REPO_ROOT / "test" / "e2e"
+# Strict external-consumer E2E subtree (sdk-e2e-sample-app-matrix.md §7).
+CONSUMER_E2E = E2E_TESTS / "consumer"
+CONSUMER_SCRIPTS = CONSUMER_E2E / "scripts"
+# Single-asset limit (kylin-sdk-architecture.md §3 / §7.1): oversized assets are
+# refused rather than split silently by whichever channel uploads them.
+MAX_ASSET_BYTES = 2 * 1024 ** 3
 PY_WRAPPER = REPO_ROOT / "wrappers" / "python"
 PY_TESTS = PY_WRAPPER / "tests"
 FFI_PY = PY_WRAPPER / "kylindriver" / "_ffi.py"
@@ -1098,6 +1104,56 @@ def e2e_suite(platform_slug, config):
              "PYTHONIOENCODING": "utf-8"})
 
 
+def standards_suites():
+    """Offline contract suites (test/README.md): no toolchain, no network."""
+    for suite in ("unit", "integration"):
+        suite_dir = REPO_ROOT / "test" / suite
+        if not suite_dir.is_dir():
+            fail("missing %s contract suite: %s" % (suite, suite_dir))
+        run([sys.executable, "-m", "unittest", "discover", "-s", str(suite_dir), "-v"],
+            cwd=str(REPO_ROOT))
+
+
+def e2e_consumer_stage(args, build_only):
+    """Drive the strict external-consumer E2E subtree from the single build entry.
+
+    `--e2e` is an OPTION of `build` / `test`, never a new subcommand
+    (sdk-e2e-sample-app-matrix.md §7.1). CI YAML only calls this script; the
+    per-app commands live in test/e2e/consumer/scripts/.
+    """
+    runner = CONSUMER_SCRIPTS / "run.py"
+    if not runner.is_file():
+        fail("missing consumer E2E runner: %s" % runner)
+    cmd = [sys.executable, str(runner)]
+    if build_only:
+        cmd.append("--build-only")
+    options = (
+        ("--app", getattr(args, "app", "")),
+        ("--platform", "" if args.platform == "auto" else args.platform),
+        ("--lang", "" if args.lang == "all" else args.lang),
+        ("--version", args.version),
+    )
+    for flag, value in options:
+        if value:
+            cmd += [flag, value]
+    if args.strict:
+        cmd.append("--strict")
+    if getattr(args, "negative_missing_lib", False):
+        cmd.append("--negative-missing-lib")
+    if DRY_RUN:
+        cmd.append("--dry-run")
+    # Do NOT use run() here: it short-circuits every command under --dry-run, so
+    # the consumer contract (pin, evidence, dev-link, strict) would never be
+    # checked and the stage would return a fake green 0. The helper's own
+    # --dry-run is side-effect-free; execute it for real and propagate its
+    # documented 0/1/2 exit code instead of flattening it through fail().
+    # The helper resolves the KylinArtifacts CLI from --kyart /
+    # KYLINARTIFACTS_DIR / KYLIN_OPC_DIR and fails closed when it is absent;
+    # resolving it here would provision (clone) tooling on a mere build check.
+    log("e2e: " + " ".join(cmd))
+    return subprocess.run(cmd, cwd=str(CONSUMER_E2E)).returncode
+
+
 def report_gate(platform_slug, config, paths):
     """Phase 0 `XL-01`: validate every emitted report and diff each language vs the ABI.
 
@@ -1611,6 +1667,8 @@ def asset_name(version, platform_slug, ext, language=None):
 
 def cmd_build(args):
     """ScriptContract §2.1: by default build only the host platform; artifacts land in build/<p>/<c>/."""
+    if getattr(args, "e2e", False):
+        return e2e_consumer_stage(args, True)
     langs = ordered_langs(select_langs(args.lang, args.strict, "build"))
     platform_slug = resolve_platform(args.platform, args.allow_cross)
     # ScriptContract §2.4 / §3.3: the version is resolved ONCE per invocation and
@@ -1640,6 +1698,9 @@ def cmd_build(args):
 
 def cmd_test(args):
     """ScriptContract §2.2: per-language smoke + cross-language conformance (mandatory CI gate)."""
+    if getattr(args, "e2e", False):
+        return e2e_consumer_stage(args, False)
+    standards_suites()
     langs = ordered_langs(select_langs(args.lang, args.strict, "test"))
     platform_slug = resolve_platform(args.platform, args.allow_cross)
     root = ensure_layout(platform_slug, args.config)
@@ -1882,6 +1943,15 @@ def _assert_thin(staged, strict):
                      % (asset, hit))
 
 
+def assert_asset_size(asset):
+    """kylin-sdk-architecture.md §7.1: a single asset must not exceed 2 GB."""
+    size = asset.stat().st_size if isinstance(asset, Path) else int(asset)
+    if size > MAX_ASSET_BYTES:
+        fail("single asset %s is %d bytes, over the %d-byte limit — split by "
+             "component before publishing (SDK architecture §7.1)"
+             % (getattr(asset, "name", asset), size, MAX_ASSET_BYTES))
+
+
 def cmd_package(args):
     """ScriptContract §2.4: input in build/<p>/<c>/, output collected into the SINGLE delivery-staging root build/dist/ (OutputFolder §0 / Engine §2 / SKILL.md)."""
     platform_slug = resolve_platform(args.platform, args.allow_cross)
@@ -1941,6 +2011,7 @@ def cmd_package(args):
                  "extension are indistinguishable — give each a distinct extension or merge "
                  "them into one archive (Engine quick-reference / PackageConfig §2)."
                  % (staged[name].name, item.name, name))
+        assert_asset_size(item)
         staged[name] = item
         target = pkg / name
         if item.resolve() == target.resolve():
@@ -2307,6 +2378,17 @@ def add_common(parser):
                              "imports KylinSDK honors it)")
 
 
+def add_e2e_options(parser):
+    """sdk-e2e-sample-app-matrix.md §7.1: --e2e belongs to `build` / `test` only."""
+    parser.add_argument("--e2e", action="store_true",
+                        help="drive the strict external-consumer E2E subtree "
+                             "(published bytes only; never a second build entry)")
+    parser.add_argument("--app", default="",
+                        help="select one canonical consumer app name (with --e2e)")
+    parser.add_argument("--negative-missing-lib", action="store_true",
+                        help="run the C08 no-fallback negative case (with --e2e)")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="%s in-repo build script (single local + CI entry point; ScriptContract §0)" % PRODUCT)
@@ -2316,8 +2398,10 @@ def main():
 
     p_build = subparsers.add_parser("build", help="build core + wrapper (ScriptContract §2.1)")
     add_common(p_build)
+    add_e2e_options(p_build)
     p_test = subparsers.add_parser("test", help="smoke + conformance (ScriptContract §2.2)")
     add_common(p_test)
+    add_e2e_options(p_test)
     p_clean = subparsers.add_parser("clean", help="graded cleanup (ScriptContract §2.3)")
     p_clean.add_argument("level", nargs="?", default=None,
                          help="artifact | obj | cache | all (default: clears build/<p>/<c>, does not clear the cache)")

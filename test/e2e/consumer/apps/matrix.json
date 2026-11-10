@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "coverage": {
+    "apps": 11,
+    "platform_primary": 6,
+    "language_primary": 5,
+    "platforms": 6,
+    "languages": 11
+  },
+  "apps": [
+    {"cell": "P1", "name": "sampleWinGoTest", "platform": "windows-x64", "language": "go", "kind": "platform-primary", "runner": "windows-x64", "implemented": false},
+    {"cell": "P2", "name": "sampleMacNodeTest", "platform": "darwin-arm64,darwin-x64", "language": "node", "kind": "platform-primary", "runner": "macos-arm64,macos-x64", "implemented": false},
+    {"cell": "P3", "name": "sampleLinuxCppTest", "platform": "linux-x64", "language": "cpp", "kind": "platform-primary", "runner": "linux-x64", "implemented": false},
+    {"cell": "P4", "name": "sampleIOSSwiftTest", "platform": "ios-arm64", "language": "swift", "kind": "platform-primary", "runner": "ios-device,ios-simulator", "implemented": false},
+    {"cell": "P5", "name": "sampleAndroidKotlinTest", "platform": "android-arm64", "language": "kotlin", "kind": "platform-primary", "runner": "android-device,android-emulator", "implemented": false},
+    {"cell": "P6", "name": "sampleOhosArkTSTest", "platform": "ohos-arm64", "language": "arkts", "kind": "platform-primary", "runner": "ohos-device", "implemented": false},
+    {"cell": "L1", "name": "sampleMacPythonTest", "platform": "darwin-arm64", "language": "python", "kind": "language-primary", "runner": "macos-arm64", "implemented": false},
+    {"cell": "L2", "name": "sampleMacRustTest", "platform": "darwin-arm64", "language": "rust", "kind": "language-primary", "runner": "macos-arm64", "implemented": false},
+    {"cell": "L3", "name": "sampleMacJavaTest", "platform": "darwin-arm64", "language": "java", "kind": "language-primary", "runner": "macos-arm64", "implemented": false},
+    {"cell": "L4", "name": "sampleAndroidDartTest", "platform": "android-arm64", "language": "dart", "kind": "language-primary", "runner": "android-device,android-emulator", "implemented": false},
+    {"cell": "L5", "name": "sampleMacWasmTest", "platform": "any", "language": "js-lite", "kind": "language-primary", "runner": "macos-headless-browser", "implemented": false}
+  ]
+}

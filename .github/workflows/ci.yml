@@ -1,8 +1,9 @@
 # Internal test environment (pre-release `vX.Y.Z-rcN` tags only).
 #
-# Manual dispatch ONLY: pass RELEASE_TAG (a `v*-rcN` tag that already exists on
-# the remote). Every job re-guards on `contains(..., '-rc')` so an official tag
-# dispatched here is a no-op instead of a wasted build.
+# Two triggers: an offline gate on every pull request, and manual dispatch with
+# RELEASE_TAG (a `v*-rcN` tag that already exists on the remote). The publish
+# jobs re-guard on `contains(..., '-rc')` so an official tag dispatched here is
+# a no-op instead of a wasted build; the PR gate has its own event guard.
 #
 # This is the source of the QA test packages: it publishes to KylinArtifacts
 # (the central internal store) ONLY — never a GitHub prerelease, never Gitee,
@@ -15,6 +16,7 @@
 name: ci
 
 on:
+  pull_request:
   workflow_dispatch:
     inputs:
       RELEASE_TAG:
@@ -26,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.inputs.RELEASE_TAG }}
+  group: ci-${{ github.event.inputs.RELEASE_TAG || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -35,6 +37,27 @@ env:
   SCRIPT: scripts/build.py
 
 jobs:
+  # Every PR: the offline gate only. One call into the single build entry, no
+  # inlined per-language commands, no publish, no KylinArtifacts access.
+  pr-offline-gate:
+    name: PR offline gate (windows-x64)
+    if: github.event_name == 'pull_request'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Contract suites + smoke + conformance (script-owned)
+        shell: bash
+        run: python3 "$SCRIPT" test --lang rust --strict
+
   test:
     name: Test (${{ matrix.platform }})
     if: contains(github.event.inputs.RELEASE_TAG, '-rc')

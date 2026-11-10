@@ -40,9 +40,35 @@ switches `--no-install` / `--no-package` / `--no-sdk`).
 | `--config` | `debug` \| `release` \| `relwithdebinfo` \| `minsizerel`, default `release`. A top-level option, so it goes **before** the subcommand: `scripts/build.py --config debug build` |
 | `publish --kylinartifacts-dir` | explicit path to the KylinArtifacts checkout (CI pins it instead of auto-provisioning) |
 | `publish --notes-file` | override the store release body (default: the annotated tag message) |
+| `build --e2e` / `test --e2e` | drive the strict external-consumer E2E subtree (published bytes only); an option of the existing subcommands, never a second entry point |
+| `--app` / `--negative-missing-lib` | with `--e2e`: select one canonical app, or run the C08 no-fallback case |
 
 `--version` is also gated against every probed manifest: the release core
 (`v0.1.0-rc1` → `0.1.0`) must equal the version each manifest declares.
+
+## Consumer E2E and offline contract suites
+
+`test` now runs the offline `test/unit` and `test/integration` contract suites
+first — the suite map lives in `test/README.md`. `package` also refuses any
+single asset over 2 GB instead of letting a channel split it silently.
+
+The strict external-consumer layer is a **separate stage** driven through the
+same entry point, not a second build tool:
+
+```bash
+python scripts/build.py build --e2e --app sampleMacNodeTest --strict
+python scripts/build.py test --e2e --version v0.1.0-rc1 --strict
+python scripts/build.py test --e2e --platform darwin-arm64 --strict
+```
+
+`test --e2e` validates the committed declaration + published-asset evidence,
+requires a real `kyart` v2 lock, then restores the published bytes with
+`kyart install --frozen`, runs the selected apps and compares their canonical
+result payload byte-for-byte against the golden with a `native_loaded`
+assertion. It refuses development-linked bytes and returns exit `2` for a
+missing lock, app, toolchain or device — never a silent green cell. `--dry-run`
+is a plan-only wiring check and is refused under `--strict`. See
+`test/e2e/consumer/README.md` for the 11-app matrix and the deferrals.
 
 ## Language → asset token
 

@@ -44,9 +44,12 @@ skip. En executable case must point at a test in this folder.
 | `pending-credentialed-smoke` | needs a fake provider for the full OAuth dance or real credentials |
 | `pending-baseline` | needs the criterion performance baseline (TASK-506) |
 
-The latest run on this host: **42 tests, 0 failures** (12 wrapper-level cases
-plus 30 case executions counted from `cases.json`) — see the Stage J report in
-the doc repo for the per-case table.
+The latest offline run on this host: **24 tests, 1 skipped, 1 pre-existing
+failure** in `test_e2e_report.py` (XE-12 and XE-17 need the fake provider
+server). The same result reproduces on an untouched checkout, so it is an
+environment-dependent baseline issue, not a regression. The older
+"42 tests, 0 failures" figure refers to the Stage J report in the doc repo and
+is no longer the current host result.
 
 ## Rules encoded in the suite
 
@@ -57,3 +60,19 @@ the doc repo for the per-case table.
 - All runtime output lands in `%TEMP%/KylinDriver/e2e/`, never in the repo.
 - A fake provider that actually checks the app password backs the
   wrong-credentials case; the Stage I wrapper fixture is reused unchanged.
+
+## Consumer-side E2E (separate layer)
+
+This folder's harness is an **offline, in-repo** suite that loads the packaged
+artifact from `build/<platform>/<config>/lib/`. It cannot prove that a
+*published* SDK resolves and loads in an external app. That role belongs to the
+strict external-consumer subtree in [`consumer/`](consumer/README.md): it has
+its own committed declaration + published-asset evidence, the 11-app N+M matrix,
+the shared C01–C09 case set and goldens, and `canonical.py` / `run.py` /
+`compare.py` helpers, all driven by `python scripts/build.py test --e2e`. The
+real `kyart` v2 lock is still pending published bytes; the helper fails closed
+until it exists.
+
+The two layers are deliberately kept apart: moving this harness into the
+`test/integration/` peer suite is a follow-up so its existing 24-test offline
+harness is not broken in one change. See [`test/README.md`](../README.md) for the suite map.
