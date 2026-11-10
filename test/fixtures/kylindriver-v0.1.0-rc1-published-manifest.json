@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.1.0",
+  "product": "kylindriver",
+  "version": "v0.1.0-rc1",
+  "git_tag": "kylindriver-v0.1.0-rc1",
+  "release_type": "non-official",
+  "source": "KylinArtifacts/manifest.json snapshot (producer fixture for the additive-only round-trip)",
+  "assets": [
+    {"filename": "kylindriver-v0.1.0-rc1-android-arm64.tar.gz", "platform": "android-arm64", "layer": "core", "sha256": "c1e04f66362e516dc780285537c3eeb42bd2dc7aede6b5c9577db7f3a8daa686"},
+    {"filename": "kylindriver-v0.1.0-rc1-dart-any.tar.gz", "platform": "dart-any", "layer": "wrapper", "sha256": "65a43d5b135d7d5c2315d52667b08d04e37b6ec6d4b671bef28a40c77380f3a8"},
+    {"filename": "kylindriver-v0.1.0-rc1-darwin-arm64.tar.gz", "platform": "darwin-arm64", "layer": "core", "sha256": "76a8bd9b9430ab2e7dea01781a920c19fefcd86f5eed72ce0e147f87034d3b24"},
+    {"filename": "kylindriver-v0.1.0-rc1-darwin-x64.tar.gz", "platform": "darwin-x64", "layer": "core", "sha256": "e66dfe235aa1d141d4a4ed543c76971fd55f24f6b48ffcabac3b057b95d93ce7"},
+    {"filename": "kylindriver-v0.1.0-rc1-go-any.tar.gz", "platform": "go-any", "layer": "wrapper", "sha256": "5be6adf7b510f1d3eeee468928d60f2ecdf93392af4c858b40bbccec6598ae37"},
+    {"filename": "kylindriver-v0.1.0-rc1-ios-arm64.tar.gz", "platform": "ios-arm64", "layer": "core", "sha256": "47ec9c1babecef337e0e6776cbe9a3524b746873c90ac43fbdc0a926d1921847"},
+    {"filename": "kylindriver-v0.1.0-rc1-kotlin-any.tar.gz", "platform": "kotlin-any", "layer": "wrapper", "sha256": "7526fde05246ce367214d168186842d738f94acb96554ef27df14268d211a998"},
+    {"filename": "kylindriver-v0.1.0-rc1-linux-x64.tar.gz", "platform": "linux-x64", "layer": "core", "sha256": "2db1c1b76c7d4b21110385d63885ca82dba17613e1d42485b47ea9186985e451"},
+    {"filename": "kylindriver-v0.1.0-rc1-ohos-arm64.tar.gz", "platform": "ohos-arm64", "layer": "core", "sha256": "275b4c97432b525856351d0c19f274993c7940137ede5076880d7310001e118f"},
+    {"filename": "kylindriver-v0.1.0-rc1-python-any.tar.gz", "platform": "python-any", "layer": "wrapper", "sha256": "31fb6dfa69b845c8fda3f3c1c135d3218b02c7b4bc0d87ebb3c02b867757cb5e"},
+    {"filename": "kylindriver-v0.1.0-rc1-swift-any.tar.gz", "platform": "swift-any", "layer": "wrapper", "sha256": "3c706b072bb4b1ee686fe3c1643c64bf2c2f7d2186aacc703ab99121e815c69d"},
+    {"filename": "kylindriver-v0.1.0-rc1-ts-any.tar.gz", "platform": "ts-any", "layer": "wrapper", "sha256": "03ad4c1cf20bf6d9bf0f6ac144ff8b208c51e4236a454b8fb8588de07d008771"},
+    {"filename": "kylindriver-v0.1.0-rc1-wasm-any.tar.gz", "platform": "wasm-any", "layer": "wrapper", "sha256": "13f97bf3882e18180a8bf136e0079e0e9ef032bd2a8835840d7af8a56f4b0b33"},
+    {"filename": "kylindriver-v0.1.0-rc1-windows-x64.tar.gz", "platform": "windows-x64", "layer": "core", "sha256": "4b877a00dac46961d53de35ab6cb5aaf1f4ecd06c98d378f3d76cd25adc50f12"}
+  ]
+}

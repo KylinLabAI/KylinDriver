@@ -47,7 +47,7 @@ leaves the device, so the storage provider only ever sees ciphertext.
 | `core/` | Single compute layer: Rust kernel (`local/`, including the connectors in `local/src/connector/`), provider design notes (`cloud/`), platform-native bridges (`native/`) |
 | `wrappers/` | Thin per-language bindings over the C ABI (`dart`, `swift`, `kotlin`, `arkts`, `java`, `node`, `js-lite`, `python`, `go`, `cpp`, `rust`) |
 | `examples/` | Integration demos: `core_only_cpp` (C ABI directly), `dart_with_core`, `dart_with_wrapper` |
-| `test/` | Centralized cross-language tests (`core/`, `wrappers/`, `runners/`, `case_lists/`, `fixtures/`) |
+| `test/` | Centralized tests: peer suites (`core/`, `wrappers/`, `unit/`, `integration/`, `e2e/`), the strict external-consumer E2E subtree (`e2e/consumer/`), shared `runners/`, `case_lists/`, `fixtures/`, `tools/`, and the `test/README.md` suite map |
 | `docs/` | `references.md` pointer plus `engineering` / `production` links into the centralized doc repo |
 | `scripts/` | Unified build entrypoint (`scripts/build.py`, added by the release-build stage) |
 | `build/` | The single artifact root (gitignored, created by the build) |
@@ -124,9 +124,16 @@ python --version     # build tooling
 
 ```bash
 python scripts/build.py build     # cargo build + cbindgen header
-python scripts/build.py test      # fmt + clippy + tests + case lists + Python + E2E
+python scripts/build.py test      # contract suites + fmt + clippy + tests + case lists + Python + E2E
 python scripts/build.py package   # -> build/<platform>/<config>/ + build/dist/
+python scripts/build.py test --e2e --version v0.1.0-rc1 --strict  # consumer E2E (published bytes)
 ```
+
+The `--e2e` option of `build` / `test` drives the strict external-consumer
+subtree in `test/e2e/consumer/`: it declares the pin, commits real published
+asset evidence and restores the published artifact through `kyart install
+--frozen` once a real committed lock exists — never the local build tree. Until
+that lock is generated, the stage fails closed instead of reporting a green run.
 
 Never hand-run `cargo` / `flutter` / `npm` per directory; CI runs
 `python scripts/build.py test` and `package` on ubuntu-22.04, macos-14, and
@@ -155,8 +162,10 @@ shared case lists, and the packaged-artifact E2E suite. `python scripts/build.py
 package` produces the `build/<platform>/<config>/` tree and stages the
 deliverables into `build/dist/`.
 
-Tests are centralized under `test/`:
+Tests are centralized under `test/`; [`test/README.md`](test/README.md) is the suite map with one runner entry per suite:
 
+- `test/unit/`, `test/integration/` — offline contract suites (run by `build.py test`)
+- `test/e2e/consumer/` — strict external-consumer E2E subtree (11-app matrix, C01–C09, committed declaration + published-asset evidence, fail-closed lock gate)
 - `test/core/` — Rust kernel tests
 - `test/wrappers/` — per-wrapper conformance tests
 - `test/runners/` — language runners that execute the shared case lists
