@@ -174,7 +174,7 @@ jobs:
           node-version: '22'
 
       - name: Package all language bindings
-        run: python3 "$SCRIPT" package --lang node,js-lite,dart,swift,kotlin,python,go --platform any --version "$RELEASE_TAG" --strict
+        run: python3 "$SCRIPT" package --lang node,js-lite,dart,swift,kotlin,java,cpp,python,go --platform any --version "$RELEASE_TAG" --strict
 
       - uses: actions/upload-artifact@v4
         with:

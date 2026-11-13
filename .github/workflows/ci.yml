@@ -68,19 +68,18 @@ jobs:
         # `langs` is explicit per runner: the script defaults to `--lang all`
         # and `--strict` makes an ABSENT toolchain fatal, so each row names
         # exactly the bindings it can compile and test. The union covers every
-        # binding whose toolchain exists on a stock runner; `dart` / `kotlin`
-        # ship as source in `package` because no hosted runner image carries
-        # their toolchains.
+        # binding whose toolchain exists on a stock runner; `dart` ships as source
+        # in `package` because no hosted runner image carries its toolchain.
         include:
           - os: ubuntu-22.04
             platform: linux-x64
-            langs: rust,node,js-lite,python,go
+            langs: rust,cpp,node,js-lite,python,go
           - os: macos-14
             platform: darwin-arm64
-            langs: rust,swift,node,js-lite,python,go
+            langs: rust,swift,java,cpp,node,js-lite,python,go
           - os: windows-2022
             platform: windows-x64
-            langs: rust,node,python,go
+            langs: rust,cpp,node,python,go
     steps:
       - uses: actions/checkout@v4
         with:
@@ -284,7 +283,7 @@ jobs:
       # compiled core, so they are produced once, not per OS.
       - name: Package all language bindings
         shell: bash
-        run: python3 "$SCRIPT" package --lang node,js-lite,dart,swift,kotlin,python,go --platform any --version "$RELEASE_TAG" --strict
+        run: python3 "$SCRIPT" package --lang node,js-lite,dart,swift,kotlin,java,cpp,python,go --platform any --version "$RELEASE_TAG" --strict
 
       - uses: actions/upload-artifact@v4
         with:

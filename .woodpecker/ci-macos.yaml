@@ -28,9 +28,9 @@
 # * Build-host topology (Engine §3.1 woodpecker-ci policy, derived from the fleet):
 #     - macOS agent (darwin/amd64): darwin-arm64 + darwin-x64 native cores, ios-arm64
 #       + android-arm64 slices, and EVERY `-<language>-any` binding (dart · node→ts ·
-#       js-lite→wasm+ts · python · kotlin→kotlin+java · go · swift). This host carries
-#       all the toolchains (cargo, python3, node/npm via nvm, dart, JDK+kotlinc, go,
-#       swift) — per user-config/woodpecker-info.md §4.
+#       js-lite→wasm+ts · python · kotlin · java · cpp · go · swift). This host carries
+#       all the toolchains (cargo, python3, node/npm via nvm, dart, JDK+gradle+kotlinc,
+#       go, swift, cmake) — per user-config/woodpecker-info.md §4.
 #     - windows agent (windows/amd64): windows-x64 native core + ohos-arm64 (the OHOS
 #       SDK is Windows-only on this fleet) + linux-x64 built inside WSL2.
 #     - linux agent (linux/amd64): HUB ONLY — never compiles (no cargo/node/npm).
@@ -76,7 +76,7 @@ steps:
       # smoke + conformance for every language this agent hosts. `--lang` is EXPLICIT:
       # the script defaults to `all`, and under `--strict` an absent toolchain is FATAL.
       # The union across the two builders covers every binding the repo declares.
-      - python3 "$SCRIPT" test --lang rust,dart,swift,kotlin,node,js-lite,python,go --version "$TAG" --strict
+      - python3 "$SCRIPT" test --lang rust,dart,swift,kotlin,java,cpp,node,js-lite,python,go --version "$TAG" --strict
       # Apple cores ship the iCloud bridge (`core/native/icloud`): build.py links
       # the Swift/CloudKit object only when this feature is on, and it refuses the
       # feature anywhere but an Apple host. Exported after `test` on purpose: the
@@ -84,7 +84,7 @@ steps:
       - export KYLINDRIVER_CARGO_FEATURES=icloud-bridge
       # darwin-arm64: the native core PLUS every `-any` binding (platform-independent;
       # `package` copies each into the single delivery staging root build/dist/).
-      - python3 "$SCRIPT" build --platform darwin-arm64 --lang rust,dart,swift,kotlin,node,js-lite,python,go --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" build --platform darwin-arm64 --lang rust,dart,swift,kotlin,java,cpp,node,js-lite,python,go --version "$TAG" --allow-cross --strict
       - python3 "$SCRIPT" package --platform darwin-arm64 --version "$TAG" --allow-cross --strict
       # darwin-x64: the core only (the bindings above are already staged; `--lang rust`
       # keeps this row from re-emitting the identical `-any` filenames).

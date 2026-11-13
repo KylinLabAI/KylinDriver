@@ -107,7 +107,8 @@ KYLINARTIFACTS_REPO = os.environ.get(
 KYLINARTIFACTS_VERSION = os.environ.get("KYLINARTIFACTS_VERSION", "master").strip() or "master"
 
 # ScriptContract §3.1: full set of --lang values
-LANGS = ("rust", "dart", "swift", "kotlin", "arkts", "node", "js-lite", "python", "go", )
+LANGS = ("rust", "dart", "swift", "kotlin", "java", "cpp", "arkts", "node", "js-lite",
+         "python", "go", )
 
 # Binding-coverage contract (scripts/audit_binding_coverage.py, run at authoring
 # time): the roots that hold ONE binding per language. Every detected language must
@@ -306,7 +307,7 @@ PY_WRAPPER = REPO_ROOT / "wrappers" / "python"
 PY_TESTS = PY_WRAPPER / "tests"
 FFI_PY = PY_WRAPPER / "kylindriver" / "_ffi.py"
 ICLOUD_BRIDGE_FEATURE = "icloud-bridge"
-WRAPPER_LANGS = ("dart", "swift", "kotlin", "arkts", "node", "js-lite", "python", "go")
+WRAPPER_LANGS = ("dart", "swift", "kotlin", "java", "cpp", "arkts", "node", "js-lite", "python", "go")
 # Phase 0 report platform grammar (`test/runners/report.py`): desktop `<os>-<arch>`
 # only; mobile/wasm lanes record their subset in later phases.
 DESKTOP_PLATFORM_RE = re.compile(r"^(windows|darwin|linux)-[a-z0-9]+$")
@@ -320,6 +321,8 @@ LANG_TOKEN = {
     "dart": "dart",
     "swift": "swift",
     "kotlin": "kotlin",
+    "java": "java",
+    "cpp": "cplusplus",
     "arkts": "arkts",
     "python": "python",
     "go": "go",
@@ -1423,6 +1426,17 @@ def _run_wrapper_suite(lang, env, base, platform_slug, config):
         env["KYLINDRIVER_WASM_DIR"] = str(base / "pkg" / "js-lite")
         run(["npm", "test"], cwd=str(root), env=env)
         return
+    if lang == "java":
+        # `wrappers/java` is a JNA module with no corpus runner of its own; the
+        # host-level gate is the module compiling against the pinned JNA API.
+        run(["gradle", "-p", str(root), "build"], cwd=str(root), env=env)
+        return
+    if lang == "cpp":
+        # The C++ wrapper is a link contract, not code: configuring it proves the
+        # generated header exists and the packaged CMake config parses.
+        run(["cmake", "-S", str(root), "-B", str(base / "obj" / "cpp")],
+            cwd=str(root), env=env)
+        return
     script = root / "test.sh"
     if not script.is_file():
         fail("missing wrapper test script: %s" % script)
@@ -2306,9 +2320,9 @@ def cmd_publish(args):
                  "edition rides in the composite slot instead of becoming its own product and "
                  "store release" % staged_product)
         slot = store_slot(staged_product, language, platform_slug)
-        # The store's slot grammar cannot express every registered asset token: `cpp`'s token is
-        # `c++`, and `+` is not in the grammar. Fall back to the bare platform slug (still valid)
-        # and say so LOUDLY — the alternatives are worse: `cpp-any` invents a synonym token the
+        # The store's slot grammar cannot express every registered asset token: a historical
+        # `c++` token carries `+`, which is not in the grammar. Fall back to the bare platform
+        # slug (still valid) and say so LOUDLY — the alternatives are worse: a synonym token the
         # token table forbids, and failing here would drop a declared deliverable.
         if not STORE_SLOT_RE.fullmatch(slot):
             log("  WARNING: store slot '%s' is not expressible by the store's platform grammar "
