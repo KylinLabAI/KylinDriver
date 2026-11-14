@@ -658,6 +658,7 @@ private enum ICloudBridge {
     }
 
     private static func entitledContainers() -> [String] {
+        #if os(macOS)
         guard let task = SecTaskCreateFromSelf(nil),
               let value = SecTaskCopyValueForEntitlement(
                   task, containerEntitlement as CFString, nil)
@@ -665,12 +666,24 @@ private enum ICloudBridge {
             return []
         }
         return (value as? [String]) ?? []
+        #else
+        // iOS does not expose the process's own entitlements to user code. A host
+        // that knows its container sets `KD_ICLOUD_CONTAINER_ID`; otherwise CloudKit
+        // enforces the entitlement when the container is opened.
+        return []
+        #endif
     }
 
     /// A missing entitlement must surface as a typed "unavailable", never as a
     /// CloudKit exception, so the chooser can hide the row (tech_design.md §3.6).
     private static func hasEntitlement(_ identifier: String) -> Bool {
-        entitledContainers().contains(identifier)
+        #if os(macOS)
+        return entitledContainers().contains(identifier)
+        #else
+        // The process cannot read its own entitlements on iOS, so CloudKit is the
+        // authority: an unauthorized container fails when it is opened.
+        return true
+        #endif
     }
 
     /// Resolves and validates the container once per request.
@@ -920,12 +933,13 @@ private enum ICloudBridge {
             var failure: Error?
             var recordFailure: Error?
             let done = DispatchSemaphore(value: 0)
-            operation.perRecordDeleteCompletionBlock = { _, error in
-                if let error = error as? CKError, error.code == .unknownItem {
-                    // Already gone is the requested end state.
-                    return
-                }
-                if let error {
+            if #available(macOS 12.0, iOS 15.0, *) {
+                operation.perRecordDeleteBlock = { _, result in
+                    guard case let .failure(error) = result else { return }
+                    if let error = error as? CKError, error.code == .unknownItem {
+                        // Already gone is the requested end state.
+                        return
+                    }
                     recordFailure = error
                 }
             }
