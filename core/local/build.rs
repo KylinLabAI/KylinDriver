@@ -124,12 +124,23 @@ fn link_icloud_bridge(crate_dir: &Path) {
     // and friends), which live next to the compiler rather than in the SDK, and
     // the Swift runtime modules live in the SDK. Without both search paths the
     // link fails with `undefined __swift_FORCE_LOAD_$_swiftCompatibility*`.
-    for path in swift_search_paths(&swiftc, sdk) {
+    for path in swift_search_paths(&swiftc, sdk, &sdk_path) {
         println!("cargo:rustc-link-search=native={}", path.display());
     }
-    println!("cargo:rustc-link-search=native=/usr/lib/swift");
+    if target_os == "macos" {
+        // The host Swift runtime lives outside the SDK on macOS only. An iOS
+        // binary must resolve `libswiftCore` from the iOS SDK, never from here.
+        println!("cargo:rustc-link-search=native=/usr/lib/swift");
+    }
     println!("cargo:rustc-link-lib=dylib=swiftCore");
-    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    if target_os == "macos" {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    }
+    // Rust links with `-nodefaultlibs`, so clang never adds its own compiler-rt,
+    // and the Swift code's stack probes (`___chkstk_darwin`) stay undefined.
+    if let Some(runtime) = compiler_rt_archive(sdk) {
+        println!("cargo:rustc-link-arg={}", runtime.display());
+    }
     for framework in ["CloudKit", "Foundation", "Security", "CryptoKit"] {
         println!("cargo:rustc-link-arg=-Wl,-framework,{framework}");
     }
@@ -178,8 +189,11 @@ fn ohos_lib_dir() -> Option<PathBuf> {
 }
 
 /// Directories the Swift linker needs: the toolchain's own runtime dir (holds the
-/// compatibility archives) and the SDK's Swift modules.
-fn swift_search_paths(swiftc: &str, platform: &str) -> Vec<PathBuf> {
+/// compatibility archives) and the TARGET platform SDK's Swift modules. Both must
+/// follow the target — an iOS build that searched the host SDK picked up the
+/// macOS `libswiftCore.tbd` and failed with "building for 'iOS', but linking in
+/// dylib ... built for 'macOS'".
+fn swift_search_paths(swiftc: &str, platform: &str, sdk_path: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let compiler = command_output("xcrun", &["--find", "swiftc"])
         .or_else(|| Some(swiftc.to_string()).filter(|path| Path::new(path).is_absolute()));
@@ -189,10 +203,25 @@ fn swift_search_paths(swiftc: &str, platform: &str) -> Vec<PathBuf> {
             paths.push(toolchain_usr.join("lib").join("swift").join(platform));
         }
     }
-    if let Some(sdk) = command_output("xcrun", &["--show-sdk-path"]) {
-        paths.push(Path::new(&sdk).join("usr").join("lib").join("swift"));
-    }
+    paths.push(Path::new(sdk_path).join("usr").join("lib").join("swift"));
     paths
+}
+
+/// The compiler-rt archive the Swift object needs for its arm64 stack probes.
+/// `xcrun` resolves the toolchain's resource dir, which is versioned, so never
+/// hardcode that path.
+fn compiler_rt_archive(sdk: &str) -> Option<PathBuf> {
+    let resource_dir = command_output("xcrun", &["--sdk", sdk, "clang", "-print-resource-dir"])?;
+    let name = if sdk == "iphoneos" {
+        "libclang_rt.ios.a"
+    } else {
+        "libclang_rt.osx.a"
+    };
+    let archive = Path::new(&resource_dir)
+        .join("lib")
+        .join("darwin")
+        .join(name);
+    archive.is_file().then_some(archive)
 }
 
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
