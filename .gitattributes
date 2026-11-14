@@ -1,0 +1,5 @@
+# The consumer contract compares golden-fixture bytes, so these files must be
+# checked out with LF on every platform. Windows build agents run git with
+# core.autocrlf=true, which otherwise rewrites the goldens to CRLF and makes
+# the byte comparison fail.
+test/e2e/consumer/** text eol=lf
