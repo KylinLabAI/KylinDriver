@@ -58,8 +58,13 @@ def main(argv: list[str] | None = None) -> int:
         "KYLINDRIVER_REPORT_PATH": str(report_path),
     })
 
-    command = f'{args.launcher} "{sample}" ' if args.launcher else ""
-    command += "--self-test --report " + (f'"{report_path}"' if not args.launcher else str(report_path))
+    # The launcher may be a shell pipeline (adb/hdc), so only that form needs a
+    # shell; the direct form stays an argv list — passing the flags as a string
+    # made subprocess try to execute "--self-test" as the program.
+    if args.launcher:
+        command: str | list[str] = f'{args.launcher} "{sample}" --self-test --report "{report_path}"'
+    else:
+        command = [str(sample), "--self-test", "--report", str(report_path)]
     try:
         completed = subprocess.run(command, env=env, shell=bool(args.launcher))
     finally:
