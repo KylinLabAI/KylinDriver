@@ -76,10 +76,11 @@ class XCFrameworkPackaging(unittest.TestCase):
 
     def test_xcframework_asset_name_is_a_publishable_core_slice(self):
         build = _load_build()
-        name = build.asset_name("v0.1.0-rc1", "ios-arm64", ".xcframework.tar.gz")
+        name = build.asset_name("v0.1.0-rc1", "ios-arm64-xcframework", ".tar.gz")
         match = build.ASSET_NAME_RE.match(name)
         self.assertIsNotNone(match, name)
         self.assertIsNone(match.group("language"))
-        self.assertEqual(match.group("platform"), "ios-arm64")
-        self.assertEqual(match.group("ext"), ".xcframework.tar.gz")
-        self.assertTrue(re.search(r"ios-arm64", name))
+        # A distinct slot from the raw device slice, or the store collapses them.
+        self.assertEqual(match.group("platform"), "ios-arm64-xcframework")
+        self.assertNotEqual(match.group("platform"), "ios-arm64")
+        self.assertEqual(match.group("ext"), ".tar.gz")

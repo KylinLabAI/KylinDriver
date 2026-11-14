@@ -211,7 +211,8 @@ ASSET_NAME_RE = re.compile(
     r"^(?P<product>[a-z0-9]+(?:-[a-z0-9]+)*)"
     r"-(?P<version>v\d+(?:\.\d+)*(?:-rc\d+)?)"
     r"(?:-(?P<language>[a-z][a-z0-9]*))?"
-    r"-(?P<platform>any|(?:darwin|windows|linux|ios|android|ohos)-(?:x64|arm64))"
+    r"-(?P<platform>any|(?:darwin|windows|linux|ios|android|ohos)-(?:x64|arm64)"
+    r"(?:-xcframework)?)"
     r"(?P<ext>\.(?:tar\.)?[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)$"
 )
 
@@ -837,8 +838,10 @@ def _ios_xcframework(base, config, version):
         })
     bundle = base / "pkg" / "KylinDriver.xcframework"
     build_xcframework(bundle, slices, version)
+    # The store names an asset after its slot, so the bundle cannot reuse the
+    # device slice's `ios-arm64` slot — one would overwrite the other.
     make_tarball(bundle, base / "pkg" /
-                 asset_name(version, "ios-arm64", ".xcframework.tar.gz"))
+                 asset_name(version, "ios-arm64-xcframework", ".tar.gz"))
 
 
 def _cargo_env(base):

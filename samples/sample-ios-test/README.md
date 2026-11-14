@@ -27,7 +27,7 @@ SwiftPM directly.
 ```bash
 python3 scripts/build.py package --platform ios-arm64 --allow-cross
 # bundle: build/ios-arm64/release/pkg/KylinDriver.xcframework
-# asset:  build/dist/kylindriver-<version>-ios-arm64.xcframework.tar.gz
+# asset:  build/dist/kylindriver-<version>-ios-arm64-xcframework.tar.gz
 cp -R build/ios-arm64/release/pkg/KylinDriver.xcframework samples/sample-ios-test/
 ```
 
@@ -35,7 +35,7 @@ cp -R build/ios-arm64/release/pkg/KylinDriver.xcframework samples/sample-ios-tes
 host-native. From the packaged tarball instead of the build tree:
 
 ```bash
-tar -xzf build/dist/kylindriver-*-ios-arm64.xcframework.tar.gz \
+tar -xzf build/dist/kylindriver-*-ios-arm64-xcframework.tar.gz \
     -C samples/sample-ios-test
 ```
 

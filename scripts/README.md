@@ -112,7 +112,8 @@ next to the plain core-slice tarball:
   written into `KylinDriver.xcframework/<LibraryIdentifier>/` with a per-slice
   `Info.plist`, and the top-level `Info.plist` lists all three slices;
 - the bundle is staged in `build/ios-arm64/<config>/pkg/` and published as
-  `kylindriver-<v>-ios-arm64.xcframework.tar.gz` into `build/dist/`.
+  `kylindriver-<v>-ios-arm64-xcframework.tar.gz` into `build/dist/` (a slot of
+  its own — the raw device slice keeps `ios-arm64`).
 
 The assembly is plain directory + plist work, so `test/core/test_xcframework.py`
 can verify the bundle from synthetic `.a` files on any host; producing the real
