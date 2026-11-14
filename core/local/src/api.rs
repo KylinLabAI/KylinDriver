@@ -1307,17 +1307,14 @@ impl StorageClient {
             .and_then(|record| record.remote_marker);
 
         let existing = self.meta.chunk_get(provider_id, &path)?;
-        let resumable = match &existing {
+        let resumable = matches!(
+            &existing,
             Some(manifest)
                 if !restart
                     && manifest.session_ref.is_some()
                     && manifest.total_size == data.len() as i64
-                    && manifest.content_hash.as_deref() == Some(fingerprint.as_str()) =>
-            {
-                true
-            }
-            _ => false,
-        };
+                    && manifest.content_hash.as_deref() == Some(fingerprint.as_str())
+        );
         if !resumable {
             // Drop the previous session before opening a new one so a restart
             // cannot leak provider sessions or staged parts.

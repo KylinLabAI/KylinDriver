@@ -85,6 +85,7 @@ enum BridgeRequest<'a> {
         path: &'a str,
         total: u64,
         count: i64,
+        #[serde(rename = "chunkSize")]
         chunk_size: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
         expect: Option<&'a str>,
@@ -102,6 +103,7 @@ enum BridgeRequest<'a> {
         session: &'a str,
         count: i64,
         total: u64,
+        #[serde(rename = "chunkSize")]
         chunk_size: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
         expect: Option<&'a str>,
