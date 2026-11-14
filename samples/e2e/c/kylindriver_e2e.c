@@ -1327,6 +1327,10 @@ static kd_result kd_sync_restore(kd_env *env, kd_client *client, kd_provider *pr
     return env->api->sync(client, provider, &options);
 }
 
+/* Defined below; declared here because the wait loop above it uses it. */
+static kd_result kd_get_exact(kd_env *env, kd_client *client, kd_provider *provider,
+                              const char *path, uint8_t **out, size_t *out_len);
+
 /* Press "sync now" until a local read returns exactly `want`. */
 static int kd_wait_get(kd_env *env, kd_client *client, kd_provider *provider, const char *path,
                        const uint8_t *want, size_t want_len, double timeout_s) {
