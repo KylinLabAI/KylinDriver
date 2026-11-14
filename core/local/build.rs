@@ -82,15 +82,27 @@ fn link_icloud_bridge(crate_dir: &Path) {
     let archive = out_dir.join("libkdicloud.a");
     let swiftc = env::var("SWIFTC").unwrap_or_else(|_| "swiftc".to_string());
     println!("cargo:rerun-if-env-changed=SWIFTC");
-    // The SDK selector and the target triple use different names for iOS.
+    // The SDK selector and the target triple use different names for iOS. The
+    // simulator is a separate SDK AND a separate triple suffix, but rustc reports
+    // it as `target_os=ios` with `target_env=sim` — the device SDK would otherwise
+    // produce an archive the simulator link rejects.
+    let simulator = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("sim");
     let (sdk, triple_os, deployment) = if target_os == "ios" {
-        ("iphoneos", "ios", "14.0")
+        if simulator {
+            ("iphonesimulator", "ios", "14.0")
+        } else {
+            ("iphoneos", "ios", "14.0")
+        }
     } else {
         ("macosx", "macosx", "11.0")
     };
     // macOS 11 matches the packaged MIN_SDK; it also keeps the older, still
     // supported CloudKit callback APIs warning-free.
-    let target = format!("{arch}-apple-{triple_os}{deployment}");
+    let target = if simulator {
+        format!("{arch}-apple-{triple_os}{deployment}-simulator")
+    } else {
+        format!("{arch}-apple-{triple_os}{deployment}")
+    };
     // Without an explicit --sdk, an iOS target would compile against the macOS
     // SDK that `xcrun --show-sdk-path` returns by default.
     let sdk_path = command_output("xcrun", &["--sdk", sdk, "--show-sdk-path"])
@@ -212,10 +224,10 @@ fn swift_search_paths(swiftc: &str, platform: &str, sdk_path: &str) -> Vec<PathB
 /// hardcode that path.
 fn compiler_rt_archive(sdk: &str) -> Option<PathBuf> {
     let resource_dir = command_output("xcrun", &["--sdk", sdk, "clang", "-print-resource-dir"])?;
-    let name = if sdk == "iphoneos" {
-        "libclang_rt.ios.a"
-    } else {
-        "libclang_rt.osx.a"
+    let name = match sdk {
+        "iphoneos" => "libclang_rt.ios.a",
+        "iphonesimulator" => "libclang_rt.iossim.a",
+        _ => "libclang_rt.osx.a",
     };
     let archive = Path::new(&resource_dir)
         .join("lib")
