@@ -19,6 +19,7 @@ switches `--no-install` / `--no-package` / `--no-sdk`).
 | Call | Purpose | Network |
 |------|---------|:---:|
 | `build` | compile the Rust core, regenerate the cbindgen header, stage `build/<platform>/<config>/` | No |
+| `dev [--dry-run] [--no-build]` | **required** build-and-launch entry (ScriptContract §2.6), `sdk` form: builds the core and ends at the staged-artifact banner; pure client SDK with no app/service, so `DEV_PLAN.launch` is `None`. `--dry-run` prints the plan and spawns nothing | No |
 | `test` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, case-list validation, Python wrapper tests, packaged-artifact E2E | No |
 | `clean [level]` | graded cleanup: `none` \| `default` (current `build/<p>/<c>`) \| `artifact` \| `obj` \| `cache` \| `all`; `--level 0..3` maps to `none`/`artifact`/`obj`/`all` | No |
 | `package` | produce the per-platform core slice and the thin wrapper packages, stage into `build/dist/` | No |

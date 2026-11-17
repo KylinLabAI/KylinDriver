@@ -2,7 +2,7 @@
 
 This guide explains how to rebuild KylinDriver locally and exercise it, for feature verification and daily development.
 
-All commands run from the repository root (the directory that contains `scripts/`). The single cross-platform entry point is `scripts/build.py` (stdlib-only Python 3.11+; macOS / Linux / Windows). There is no `dev` subcommand: KylinDriver is a **client storage SDK** (Rust core + C ABI + language bindings), not an application or a service, so "launch" means loading the built core from an example host, a wrapper, or the packaged-artifact E2E suite.
+All commands run from the repository root (the directory that contains `scripts/`). The single cross-platform entry point is `scripts/build.py` (stdlib-only Python 3.11+; macOS / Linux / Windows). KylinDriver is a **client storage SDK** (Rust core + C ABI + language bindings), so `dev` uses the `sdk` form: it builds the core and ends at the staged-artifact banner. There is no app or service to launch, so `DEV_PLAN.launch` is `None` by declaration.
 
 ---
 
@@ -165,7 +165,7 @@ It reads `build/dist/` (or builds and packages first when it is empty), derives 
 
 ## Key notes
 
-- **No `dev` subcommand.** The CLI is `{build|test|clean|package|publish}`; a local run loop is `build` + `test`.
+- **`dev` is the `sdk` form, build-only.** It builds the core (debug); `python3 scripts/build.py dev --dry-run` prints the plan with zero side effects.
 - **`build/` is the only artifact root**: `build/include/kylindriver.h`, `build/<platform>/<config>/{gen,obj,lib,bin,stage,test,pkg}`, `build/dist/`. Nothing is written to `target/`, a `dist/` beside the sources, or any wrapper directory.
 - **`clean` gradient**: `clean` (current `build/<p>/<c>`), `artifact`, `obj`, `cache`, `all`; also `--level 0..3`. Only `cache` / `all` delete the temp-folder cache.
 - **Environment variables**: `KYLINDRIVER_LIBRARY` (library file, all wrappers), `KYLINDRIVER_LIB_DIR` (example build-script directory), `KYLINDRIVER_CRED_STORE=memory` (headless credential store), `KYLIN_OPC_DIR` / `KYLINARTIFACTS_DIR` / `KYLIN_ARTIFACTS_REPO` / `KYLINARTIFACTS_VERSION` (publish tooling). No ports, no daemon config.
