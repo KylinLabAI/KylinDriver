@@ -52,13 +52,6 @@ internal object KylinDriverNative {
 
     /** Absolute path of the shim, or `null` when the file lookup found nothing. */
     private fun resolveShim(searched: MutableList<String>): String? {
-        val override = System.getenv("KYLINDRIVER_JNI_LIBRARY")
-            ?: System.getProperty("kylindriver.jni.library")
-        if (!override.isNullOrBlank()) {
-            // An explicit path is honoured as given, even if it does not exist:
-            // `System.load` then reports the real reason.
-            return override
-        }
         // The wrapper's own build output, relative to the directory the JVM was
         // started in (wrappers/kotlin, or the wrapper root when run from a jar).
         for (dir in walkUp(File(System.getProperty("user.dir") ?: "."))) {
@@ -81,23 +74,21 @@ internal object KylinDriverNative {
 
     private fun shimMissingMessage(searched: List<String>): String =
         "libkylindriver_jni was not found. Build it with wrappers/kotlin/build.sh, " +
-            "set KYLINDRIVER_JNI_LIBRARY, or package it as a jniLib so " +
-            "System.loadLibrary resolves it. Searched:\n" +
+            "or package it as a jniLib so System.loadLibrary resolves it. Searched:\n" +
             searched.joinToString("\n") { "  $it" }
 
-    /**
-     * Core library discovery, same order as the Python, Dart and Swift wrappers:
-     * `KYLINDRIVER_LIBRARY`, then the in-repo build outputs, then the platform
-     * loader path.
-     */
+    /** Core library discovery from app-owned build/package paths only. */
     private fun resolveCore(): String {
-        val override = System.getenv("KYLINDRIVER_LIBRARY")
-        if (!override.isNullOrBlank()) {
-            return override
+        val searched = mutableListOf<String>()
+        if (osName.contains("android")) {
+            // The APK/AAR installs the slice into nativeLibraryDir; the shim's
+            // dlopen resolves the bare name through the package namespace.
+            return coreName
         }
         for (dir in walkUp(File(System.getProperty("user.dir") ?: "."))) {
             for (profile in listOf("release", "debug")) {
                 val candidate = File(dir, "target/$profile/$coreName")
+                searched += candidate.path
                 if (candidate.isFile) return candidate.absolutePath
             }
             val buildRoot = File(dir, "build")
@@ -105,13 +96,19 @@ internal object KylinDriverNative {
             for (child in children) {
                 for (profile in listOf("release", "debug")) {
                     val nested = File(child, "$profile/lib/$coreName")
+                    searched += nested.path
                     if (nested.isFile) return nested.absolutePath
                 }
                 val candidate = File(child, coreName)
+                searched += candidate.path
                 if (candidate.isFile) return candidate.absolutePath
             }
         }
-        return coreName
+        throw IllegalStateException(
+            "native module kylindriver-core ($coreName) was not found in the app-owned " +
+                "bundle. Build it with `python scripts/build.py build` or install the " +
+                "packaged app. Searched:\n" + searched.joinToString("\n") { "  $it" },
+        )
     }
 
     private fun walkUp(start: File): List<File> {

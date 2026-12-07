@@ -6,15 +6,17 @@
 // connect a WebDAV account and put / get / delete one item.
 //
 // Usage:
-//   KYLINDRIVER_LIBRARY=/path/to/libkylindriver.{dll,so,dylib} \
-//     dart run bin/main.dart <data_dir> [webdav_endpoint username password]
+//   dart run bin/main.dart <data_dir> [webdav_endpoint username password]
+//
+// The native module is resolved from the app-owned `build/` or installed
+// package bundle; no module-location environment variable is used.
 //
 // The endpoint must be a WebDAV collection URL (for example
 // https://nas.example/dav/). `kd_put` / `kd_delete` return before the network
 // upload; the core's sync worker flushes in the background.
 
 import 'dart:ffi' as ffi;
-import 'dart:io' show Platform, exit, stderr;
+import 'dart:io' show Directory, File, Platform, exit, stderr;
 
 import 'package:ffi/ffi.dart' as pkgffi;
 
@@ -152,14 +154,37 @@ class _Api {
   String message(int code) => errorMessage(code).toDartString();
 }
 
+String _libraryName() {
+  if (Platform.isWindows) return 'kylindriver.dll';
+  if (Platform.isMacOS) return 'libkylindriver.dylib';
+  return 'libkylindriver.so';
+}
+
 ffi.DynamicLibrary _openCore() {
-  final path = Platform.environment['KYLINDRIVER_LIBRARY'];
-  if (path == null || path.isEmpty) {
-    stderr.writeln('KYLINDRIVER_LIBRARY is not set; point it at the prebuilt '
-        'libkylindriver (see examples/dart_with_core/README.md).');
-    throw StateError('missing KYLINDRIVER_LIBRARY');
+  final name = _libraryName();
+  final searched = <String>[];
+  final roots = <String>[
+    Platform.script.resolve('../../../').toFilePath(),
+    Directory.current.path,
+  ];
+  for (final root in roots) {
+    final buildRoot = Directory('$root/build');
+    if (!buildRoot.existsSync()) continue;
+    final dirs = buildRoot.listSync().whereType<Directory>().toList()
+      ..sort((a, b) => a.path.compareTo(b.path));
+    for (final dir in dirs) {
+      for (final relative in <String>['bin/$name', 'lib/$name', 'release/lib/$name', name]) {
+        final candidate = File('${dir.path}/$relative');
+        searched.add(candidate.path);
+        if (candidate.existsSync()) return ffi.DynamicLibrary.open(candidate.path);
+      }
+    }
   }
-  return ffi.DynamicLibrary.open(path);
+  throw StateError(
+    'native module kylindriver-core ($name) was not found in the app-owned '
+    'bundle. Run `python scripts/build.py build` first. Searched:\n'
+    '  ${searched.join('\n  ')}',
+  );
 }
 
 String _fixedString(ffi.Array<ffi.Uint8> array, int length) {
@@ -181,7 +206,7 @@ void main(List<String> args) {
   if (args.isEmpty) {
     stderr.writeln('usage: dart run bin/main.dart <data_dir> '
         '[webdav_endpoint username password]');
-    stderr.writeln('       (set KYLINDRIVER_LIBRARY first)');
+    stderr.writeln('       (build the app-owned native module first)');
     exit(2);
   }
 

@@ -44,4 +44,4 @@ Build the slice first: `python scripts/build.py build --platform <platform>`.
 - No logic lives here. Every wrapper is a thin shim over the same 24 exported
   symbols; behaviour must not diverge between languages.
 - The samples load the slice at runtime so `XE-20` can prove the
-  missing-library contract (`KYLINDRIVER_LIBRARY` authoritative, exit 2).
+  missing-library contract (an explicit `--library <path>` is authoritative, exit 2).

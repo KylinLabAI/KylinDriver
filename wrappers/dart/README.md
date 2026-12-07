@@ -25,9 +25,9 @@ The wrapper talks to the shared library produced by the repo build entry:
 python3 scripts/build.py build            # release, or --debug
 ```
 
-It is located exactly like the Python reference wrapper: the
-`KYLINDRIVER_LIBRARY` env var wins, otherwise `target/{release,debug}` and the
-`build/<slug>/` trees are searched for `libkylindriver.{dylib,so,dll}`.
+It is located exactly like the Python reference wrapper: an explicit
+call-site library path wins, otherwise `target/{release,debug}` and the
+app-owned `build/<slug>/` trees are searched for `libkylindriver.{dylib,so,dll}`.
 
 ### Mobile loading
 
@@ -39,8 +39,9 @@ core through the platform loader instead:
 | iOS | `DynamicLibrary.process()` | The app links the **static** `KylinDriver.xcframework` slice; iOS forbids loading downloaded code as a library, so the entry points are already in the process image. Package it with `python scripts/build.py package --platform ios-arm64`. |
 | Android | `DynamicLibrary.open('libkylindriver.so')` | `scripts/build.py` ships the `.so` for the app to place in `src/main/jniLibs/<abi>/`; the loader resolves it by bare name. |
 
-`KYLINDRIVER_LIBRARY` still wins on every platform, which is what the E2E
-samples use to point the process at a freshly built binary.
+An explicit `libraryPath` passed by the caller wins on every platform, which is
+what the E2E samples use to point the process at a known binary; no
+module-location environment variable is read.
 
 ## Use
 
@@ -95,7 +96,7 @@ card's "Try again" affordance honest.
 
 ```sh
 # unit + widget tests; native tests also exercise the real dylib when built
-# (KYLINDRIVER_LIBRARY overrides the search path). The status round-trip test
+# (an explicit call-site library path overrides the search path). The status round-trip test
 # keeps credentials out of the OS keychain, so export the in-memory store:
 KYLINDRIVER_CRED_STORE=memory flutter test
 

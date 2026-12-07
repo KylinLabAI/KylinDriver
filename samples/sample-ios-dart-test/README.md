@@ -49,8 +49,8 @@ without `-all_load` the linker drops all of them (the app then fails with
 for a reproducible checkout.
 
 No dylib is loaded at runtime. `package:kylindriver` opens
-`DynamicLibrary.process()` on iOS, so `KYLINDRIVER_LIBRARY` must stay unset and
-there is no `.so`/`.dylib` to copy into the bundle. `XE-20` still hides a
+`DynamicLibrary.process()` on iOS, so no module-location environment variable is
+read and there is no `.so`/`.dylib` to copy into the bundle. `XE-20` still hides a
 library path, but the probe asks for a non-existent dylib explicitly and
 observes the loader failure.
 
@@ -80,5 +80,5 @@ DAV/control pair reachable from the device (the shipped stub itself only binds
 `127.0.0.1`).
 
 `bin/e2e.dart` is the headless entry point for CI hosts where the iOS core can
-be loaded via `KYLINDRIVER_LIBRARY` (for example a macOS runner built for
-`darwin-arm64`); the on-device screen is the CI signal on simulators.
+be loaded via an explicit call-site library path (for example a macOS runner
+built for `darwin-arm64`); the on-device screen is the CI signal on simulators.

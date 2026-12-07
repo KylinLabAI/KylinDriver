@@ -33,11 +33,11 @@ regenerated from the Rust sources.)
 The package then loads the dylib at run time rather than linking it, so a host
 can ship the prebuilt binary from `build/<os-arch>/<config>/lib/` without relinking — and the
 package needs no `unsafeFlags`, which SPM refuses for dependencies. Lookup order
-is the same as the Dart and Python wrappers: `KYLINDRIVER_LIBRARY`, then
-`target/{release,debug}`, then `build/<slug>/<config>/lib/`, then the host bundle's
-`Frameworks` directory, then the platform loader path. A shipped app should set
-`Configuration.libraryPath` explicitly, because a sandboxed app cannot export an
-environment variable.
+is the same as the Dart and Python wrappers: `target/{release,debug}`, then
+`build/<slug>/<config>/{bin,lib}/`, then the host bundle's `Frameworks`
+directory. No module-location environment variable is read. A shipped app should
+set `Configuration.libraryPath` to a bundle-relative path because a sandboxed
+app cannot export an environment variable.
 
 ### iOS: static XCFramework lane
 

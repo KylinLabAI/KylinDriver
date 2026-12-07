@@ -43,11 +43,14 @@ from the Rust sources.
 
 Two libraries are resolved at run time:
 
-* the **addon** (`kylindriver_napi.node`) — `KYLINDRIVER_NAPI_ADDON`, then
-  `wrappers/node/build/napi/`, then the repo's `build/node/`;
-* the **core** (`libkylindriver`) — `KYLINDRIVER_LIBRARY`, then
-  `target/{release,debug}`, then `build/<slug>/`, then this package directory,
-  exactly like the Python, Dart, Swift and Kotlin wrappers.
+* the **addon** (`kylindriver_napi.node`) — `wrappers/node/build/napi/`, then
+  the repo's `build/node/`;
+* the **core** (`libkylindriver`) — `target/{release,debug}`, then
+  `build/<slug>/{bin,lib}/`, then this package directory, exactly like the
+  Python, Dart, Swift and Kotlin wrappers.
+
+No module-location environment variable is read; callers may pass an exclusive
+explicit core path for diagnostics.
 
 The addon `dlopen`s the core, so swapping the core never relinks the addon, and
 neither file carries an absolute build path.

@@ -18,7 +18,8 @@ sh wrappers/node/build.sh
 ```
 
 The addon lands in `build/node/kylindriver_napi.node`; it resolves
-`kylindriver.dll` at run time, so `KYLINDRIVER_LIBRARY` can point at another slice.
+`kylindriver.dll` at run time from the app-owned bundle, or from an explicit
+call-site library path passed to the loader.
 
 ## Run
 

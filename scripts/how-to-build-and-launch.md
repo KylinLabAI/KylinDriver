@@ -27,7 +27,7 @@ Steps performed:
 1. `cargo build` of the Rust core with `CARGO_TARGET_DIR` redirected into `build/<platform>/<config>/obj`
 2. cbindgen regenerates the repo-wide header at `build/include/kylindriver.h` (a tracked handwritten `*.h` / `*.hpp` fails the build)
 3. Shared library staged into `build/<platform>/<config>/lib/`
-4. The script prints `KYLINDRIVER_LIBRARY=<path to the built library>`
+4. The script prints the built library path for callers that pass it explicitly
 
 Key parameters:
 
@@ -72,7 +72,7 @@ python scripts/build.py test --lang rust     # builds, packages, then runs the E
 python scripts/build.py test                 # fmt + clippy + cargo test + case lists + Python + E2E
 ```
 
-`test` runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, shared case-list validation (`test/case_lists/core.json`), the Python wrapper suite (`wrappers/python/tests`), and the packaged-artifact E2E suite (`test/e2e`). The E2E suite loads the library from `build/<platform>/<config>/lib/` through `KYLINDRIVER_LIBRARY` and refuses a build-tree binary; when the staged package is missing it fails with an actionable message — there is no skip switch. CI does exactly this on ubuntu-22.04, macos-14 and windows-2022.
+`test` runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, shared case-list validation (`test/case_lists/core.json`), the Python wrapper suite (`wrappers/python/tests`), and the packaged-artifact E2E suite (`test/e2e`). The E2E suite loads the library from the app-owned `build/<platform>/<config>/lib/` bundle and refuses a build-tree binary; when the staged package is missing it fails with an actionable message — there is no skip switch. CI does exactly this on ubuntu-22.04, macos-14 and windows-2022.
 
 ### C host example (direct C ABI)
 
@@ -94,7 +94,7 @@ cargo run      # debug build + launch
 cargo test     # integration tests against the linked dev library
 ```
 
-This standalone crate (not a root-workspace member) resolves the prebuilt core in this order: `KYLINDRIVER_LIB_DIR` (explicit directory holding `include/kylindriver.h` + the library) → `vendor/kylindriver` (the git-ignored dev link created by `kyart link`) → the release manifest. The development path is the local co-dev loop:
+This standalone crate (not a root-workspace member) resolves the prebuilt core in this order: an explicit call-site library path (a directory holding `include/kylindriver.h` + the library) → `vendor/kylindriver` (the git-ignored dev link created by `kyart link`) → the release manifest. The development path is the local co-dev loop:
 
 ```bash
 python scripts/build.py build
@@ -108,7 +108,7 @@ python3 <kylinartifacts>/scripts/kyart.py link --product kylindriver --into vend
 
 `<kylinartifacts>` is the KylinArtifacts checkout (resolved from `KYLIN_OPC_DIR` by the other tooling).
 
-Then run `cargo run` from `examples/rust_egui`. Without the dev link, set `KYLINDRIVER_LIB_DIR` to your `build/<platform>/<config>/` staging directory.
+Then run `cargo run` from `examples/rust_egui`. Without the dev link, pass your `build/<platform>/<config>/` staging directory as the explicit library path.
 
 ### Python wrapper
 
@@ -117,7 +117,7 @@ python scripts/build.py build
 python -m unittest discover -s wrappers/python/tests -v
 ```
 
-The loader checks `KYLINDRIVER_LIBRARY` (absolute path to the shared library) → `<repo>/target/{release,debug}/` → `<repo>/build/<os-arch>/<config>/lib/` → the package directory. Set `KYLINDRIVER_CRED_STORE=memory` when no OS secure store is available (headless CI does this automatically). Typical use:
+The loader checks an explicit call-site library path (absolute path to the shared library) → `<repo>/target/{release,debug}/` → `<repo>/build/<os-arch>/<config>/lib/` → the package directory. Set `KYLINDRIVER_CRED_STORE=memory` when no OS secure store is available (headless CI does this automatically). Typical use:
 
 ```python
 from kylindriver import Client
@@ -168,11 +168,11 @@ It reads `build/dist/` (or builds and packages first when it is empty), derives 
 - **`dev` is the `sdk` form, build-only.** It builds the core (debug); `python3 scripts/build.py dev --dry-run` prints the plan with zero side effects.
 - **`build/` is the only artifact root**: `build/include/kylindriver.h`, `build/<platform>/<config>/{gen,obj,lib,bin,stage,test,pkg}`, `build/dist/`. Nothing is written to `target/`, a `dist/` beside the sources, or any wrapper directory.
 - **`clean` gradient**: `clean` (current `build/<p>/<c>`), `artifact`, `obj`, `cache`, `all`; also `--level 0..3`. Only `cache` / `all` delete the temp-folder cache.
-- **Environment variables**: `KYLINDRIVER_LIBRARY` (library file, all wrappers), `KYLINDRIVER_LIB_DIR` (example build-script directory), `KYLINDRIVER_CRED_STORE=memory` (headless credential store), `KYLIN_OPC_DIR` / `KYLINARTIFACTS_DIR` / `KYLIN_ARTIFACTS_REPO` / `KYLINARTIFACTS_VERSION` (publish tooling). No ports, no daemon config.
+- **Environment variables**: `KYLINDRIVER_CRED_STORE=memory` (headless credential store), `KYLIN_OPC_DIR` / `KYLINARTIFACTS_DIR` / `KYLIN_ARTIFACTS_REPO` / `KYLINARTIFACTS_VERSION` (publish tooling). No module-location environment variable is read, no ports, no daemon config.
 - **Runtime files** go to the system temp directory, never into the repository tree.
 - **Caveats found while writing this doc**:
-  - The two Dart examples are real, committed hosts: `examples/dart_with_core/bin/main.dart` calls the C ABI through `dart:ffi` (set `KYLINDRIVER_LIBRARY` to the built library), and `examples/dart_with_wrapper/lib/main.dart` is the Flutter reference app over `wrappers/dart` (a `path:` dependency, for development verification).
-  - `examples/rust_egui/README.md` still carries the co-dev-loop exit-gate TODO (`v0.1.0-rc1` release manifest wiring); until then the `vendor/kylindriver` dev link or `KYLINDRIVER_LIB_DIR` is required.
+  - The two Dart examples are real, committed hosts: `examples/dart_with_core/bin/main.dart` calls the C ABI through `dart:ffi` (pass the built library as the explicit call-site path), and `examples/dart_with_wrapper/lib/main.dart` is the Flutter reference app over `wrappers/dart` (a `path:` dependency, for development verification).
+  - `examples/rust_egui/README.md` still carries the co-dev-loop exit-gate TODO (`v0.1.0-rc1` release manifest wiring); until then the `vendor/kylindriver` dev link or an explicit call-site library directory is required.
   - Remote provider I/O in `wrappers/js-lite` is host-supplied: after `attach_transport(providerId, transport)` registers a synchronous transport, remote reads, merged listings, and sync flushes reach the host store; without one, a server operation returns the typed `KD_E_PROVIDER_UNAVAILABLE` (code 4). Because the kernel is blocking while browser `fetch` is asynchronous, the SDK must run in a worker (synchronous XHR).
 
 ---
@@ -180,7 +180,7 @@ It reads `build/dist/` (or builds and packages first when it is empty), derives 
 ## Platform notes
 
 - **Python command name**: the repo's own commands use `python scripts/build.py`; the `kyart` helper is invoked with `python3`. Use whichever alias maps to a Python 3.11+ interpreter on your host.
-- **Environment variables in a shell**: POSIX shells use `VAR=value command` or `export VAR=value`; PowerShell uses `$env:VAR = "value"`. The SDK reads the variables itself, so only the shell syntax differs.
+- **Environment variables in a shell**: use per-command assignments (`VAR=value command` on POSIX shells). No module-location environment variable is needed; the SDK reads only its credential/publishing variables, so only the shell syntax differs.
 - **Temp directory**: `%TEMP%` on Windows, `$TMPDIR` on macOS, `/tmp` on Linux — used for background logs and the KylinArtifacts cache.
 - **Executable and library names**: executables carry `.exe` on Windows; libraries are `.dll` on Windows, `.dylib` on macOS and `.so` on Linux. Both CMake examples and E2E locate them from the platform slug, so the docs use `build/kylindriver_core_only` and `<library>` generically.
 - **Windows + Visual Studio**: build the C example from a Developer shell so `cl.exe` is on `PATH`; the DLL is then copied next to the exe automatically.

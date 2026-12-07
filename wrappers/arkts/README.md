@@ -92,7 +92,7 @@ What that does:
 2. Configures `native/` with `ohos.toolchain.cmake` (`OHOS_ARCH=arm64-v8a`,
    C++17) and builds `libkylindriver_napi.so`. Because build.py copies the core
    into the package directory *after* the shim is linked, CMake also searches
-   `<KYLINDRIVER_LIB_DIR>/../../../../lib` - the `lib/` directory build.py stages
+   `<KYLINDRIVER_BUNDLE_DIR>/../../../../lib` - the `lib/` directory build.py stages
    the core in - so the link succeeds on a clean build.
 3. Copies the shim and the core into
    `build/<platform>/<config>/pkg/arkts/libs/arm64-v8a/`.
@@ -115,7 +115,7 @@ cmake -S native -B build \
   -DCMAKE_TOOLCHAIN_FILE=<ndk>/build/cmake/ohos.toolchain.cmake \
   -DOHOS_ARCH=arm64-v8a \
   -DCMAKE_BUILD_TYPE=Release \
-  -DKYLINDRIVER_LIB_DIR="$PWD/libs/arm64-v8a"
+  -DKYLINDRIVER_BUNDLE_DIR="$PWD/libs/arm64-v8a"
 cmake --build build
 ```
 

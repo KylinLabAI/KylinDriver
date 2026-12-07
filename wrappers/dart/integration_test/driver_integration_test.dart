@@ -7,7 +7,8 @@
 // The save/read flow is gated on KYLINDRIVER_TEST_ENDPOINT / _USER / _PASS and
 // skipped (with a reason) when unset. It requires the shared library to be
 // reachable: on a desktop host the build tree is auto-discovered; on a mobile
-// device pass KYLINDRIVER_LIBRARY or a bundled path.
+// device pass an explicit call-site library path or use a bundled path. No
+// module-location environment variable is read.
 
 import 'dart:io';
 

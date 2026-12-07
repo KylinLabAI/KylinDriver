@@ -12,8 +12,9 @@ against the other languages.
 
 ## Build
 
-Nothing to compile: the binding loads `build/windows-x64/<config>/lib/kylindriver.dll`.
-Set `KYLINDRIVER_LIBRARY` to use another slice.
+Nothing to compile: the binding loads `build/windows-x64/<config>/lib/kylindriver.dll`
+from the app-owned bundle. Pass an explicit call-site library path to use another
+slice.
 
 ## Run
 

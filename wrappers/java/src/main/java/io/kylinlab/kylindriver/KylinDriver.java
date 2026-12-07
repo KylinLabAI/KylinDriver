@@ -14,11 +14,10 @@ import java.util.List;
 /**
  * Native library resolution, result codes and diagnostics.
  *
- * <p>Loading is deliberately explicit instead of relying on
- * {@code java.library.path}: the packaged slice is a single file that the host
- * names, so {@code KYLINDRIVER_LIBRARY} is authoritative and a wrong value fails
- * hard (the {@code XE-20} contract). When it points at a file that does not
- * exist there is no fallback on purpose.
+ * <p>Loading is deliberately explicit instead of relying on an environment
+ * variable or {@code java.library.path}: the bundled slice is a single file
+ * derived from the code source or an explicit call-site path. A wrong explicit
+ * path fails hard (the {@code XE-20} contract) and never falls back.
  */
 public final class KylinDriver {
 
@@ -107,33 +106,24 @@ public final class KylinDriver {
     }
 
     public static synchronized String load() {
+        return load(null);
+    }
+
+    /** Loads from an explicit call-site path, or fails closed without fallback. */
+    public static synchronized String load(String explicitPath) {
         if (abi != null) {
             return loadedPath;
         }
         String mapped = System.mapLibraryName("kylindriver");
         List<String> searched = new ArrayList<>();
 
-        String fromEnv = System.getenv("KYLINDRIVER_LIBRARY");
-        if (fromEnv != null && !fromEnv.isBlank()) {
-            File file = new File(fromEnv);
+        if (explicitPath != null && !explicitPath.isBlank()) {
+            File file = new File(explicitPath);
             searched.add(file.getAbsolutePath());
             if (!file.isFile()) {
                 throw new LoadFailure(
-                    "KylinDriver native library is required but KYLINDRIVER_LIBRARY points at "
-                        + file.getAbsolutePath() + ", which is not a file",
-                    searched, null);
-            }
-            return install(file.getAbsolutePath(), searched);
-        }
-
-        String fromProperty = System.getProperty("kylindriver.library");
-        if (fromProperty != null && !fromProperty.isBlank()) {
-            File file = new File(fromProperty);
-            searched.add(file.getAbsolutePath());
-            if (!file.isFile()) {
-                throw new LoadFailure(
-                    "KylinDriver native library is required but kylindriver.library points at "
-                        + file.getAbsolutePath() + ", which is not a file",
+                    "KylinDriver native library is required but the explicit path "
+                        + file.getAbsolutePath() + " is not a file; no fallback is attempted",
                     searched, null);
             }
             return install(file.getAbsolutePath(), searched);
@@ -144,14 +134,10 @@ public final class KylinDriver {
         if (beside != null) {
             candidates.add(beside.resolve(mapped));
             candidates.add(beside.resolve("lib").resolve(mapped));
-        }
-        String jnaPath = System.getProperty("jna.library.path");
-        if (jnaPath != null) {
-            for (String dir : jnaPath.split(File.pathSeparator)) {
-                if (!dir.isBlank()) {
-                    candidates.add(Paths.get(dir).resolve(mapped));
-                }
-            }
+            Path build = beside.resolve("..").resolve("..").resolve("build")
+                .resolve(platformSlug()).resolve(buildConfig());
+            candidates.add(build.resolve("bin").resolve(mapped));
+            candidates.add(build.resolve("lib").resolve(mapped));
         }
         for (Path candidate : candidates) {
             searched.add(candidate.toAbsolutePath().toString());
@@ -160,8 +146,9 @@ public final class KylinDriver {
             }
         }
         throw new LoadFailure(
-            "KylinDriver native library is required: set KYLINDRIVER_LIBRARY to the packaged "
-                + mapped + " file; searched " + String.join(", ", searched),
+            "KylinDriver native library (" + mapped + ") was not found in the app-owned "
+                + "bundle; build it with `python scripts/build.py build` or install the "
+                + "packaged app. Searched: " + String.join(", ", searched),
             searched, null);
     }
 
@@ -200,6 +187,20 @@ public final class KylinDriver {
         } catch (URISyntaxException | RuntimeException error) {
             return null;
         }
+    }
+
+    private static String buildConfig() {
+        String config = System.getenv("KYLINDRIVER_CONFIG");
+        return config == null || config.isBlank() ? "release" : config;
+    }
+
+    private static String platformSlug() {
+        String os = System.getProperty("os.name", "").toLowerCase();
+        String arch = System.getProperty("os.arch", "").toLowerCase();
+        String cpu = arch.contains("aarch64") || arch.contains("arm64") ? "arm64" : "x64";
+        if (os.contains("win")) return "windows-" + cpu;
+        if (os.contains("mac") || os.contains("darwin")) return "darwin-" + cpu;
+        return "linux-" + cpu;
     }
 
     public static int resolvedCoreSymbols() {

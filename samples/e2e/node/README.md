@@ -27,16 +27,14 @@ fallbacks.
 - Node 20+
 - the N-API addon: `sh wrappers/node/build.sh` (needs a C compiler and the Node
   headers; the shim is plain C, no node-gyp and no network)
-- the core library resolved by `wrappers/node/lib/native.js`; set
-  `KYLINDRIVER_LIBRARY` to point at a packaged slice
+- the core library resolved by `wrappers/node/lib/native.js` from the app-owned
+  bundle, or from an explicit call-site library path
 
 ## Environment
 
 | Variable | Required | Meaning |
 |---|---|---|
 | `KYLINDRIVER_E2E_STUB` | yes | WebDAV base URL printed by `test/e2e/sample_stub.py` |
-| `KYLINDRIVER_LIBRARY` | no | explicit path to the core library |
-| `KYLINDRIVER_NAPI_ADDON` | no | explicit path to `kylindriver_napi.node` |
 | `KYLINDRIVER_CRED_STORE` | no | `memory` keeps fixture credentials out of the OS store |
 
 ## Run

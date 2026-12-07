@@ -6,8 +6,8 @@ suite stays fast. The CI `rg05-asan` job sets the flag, builds the core with
 use-after-free aborts the process, and the RSS ceiling catches growth that ASAN
 is not asked to instrument (allocator arenas, thread stacks).
 
-The library is the packaged slice (`KYLINDRIVER_LIBRARY`), never a repo build
-tree. Connection uses an unreachable loopback endpoint: `kd_provider_connect`
+The library is the app-owned packaged slice resolved from the module contract,
+never a repo build tree. Connection uses an unreachable loopback endpoint: `kd_provider_connect`
 stores configuration without dialling, so the cycle stays offline.
 """
 
@@ -20,9 +20,11 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-if str(Path(__file__).resolve().parent) not in sys.path:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+for extra in (REPO / "scripts", Path(__file__).resolve().parent):
+    if str(extra) not in sys.path:
+        sys.path.insert(0, str(extra))
 
+import module_contract  # noqa: E402
 from fixtures import OutageThenProvider  # noqa: E402
 
 CYCLES = int(os.environ.get("KYLINDRIVER_RG05_CYCLES", "1000"))
@@ -57,12 +59,9 @@ class KdConnectRequest(ctypes.Structure):
 
 
 def resolve_library() -> Path:
-    explicit = os.environ.get("KYLINDRIVER_LIBRARY", "")
-    if explicit:
-        return Path(explicit)
-    slug = os.environ.get("KYLINDRIVER_PLATFORM", "linux-x64")
-    suffix = ".dylib" if slug.startswith(("darwin", "ios")) else ".so"
-    return REPO / "build" / slug / "release" / "lib" / ("libkylindriver" + suffix)
+    slug = os.environ.get("KYLINDRIVER_PLATFORM", module_contract.host_platform_slug())
+    config = os.environ.get("KYLINDRIVER_CONFIG", "release") or "release"
+    return module_contract.resolve_library(root=REPO, platform_slug=slug, config=config)
 
 
 def declare(lib: ctypes.CDLL) -> None:

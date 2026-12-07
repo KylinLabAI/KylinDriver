@@ -23,8 +23,9 @@ python scripts/build.py build --platform windows-x64 --lang rust
 
 The staged core slice is
 `build/windows-x64/release/stage/core/lib/windows/x64/kylindriver.dll`.
-Point `KYLINDRIVER_LIBRARY` at it, or copy it next to the runner executable
-(`DynamicLibrary.open('kylindriver.dll')` searches the executable's folder).
+Pass it as the explicit call-site library path, or copy it next to the runner
+executable (`DynamicLibrary.open('kylindriver.dll')` searches the executable's
+folder).
 
 ## 2. Start the stub and set the environment
 
@@ -35,7 +36,6 @@ python test/e2e/sample_stub.py --json
 export KYLINDRIVER_E2E_STUB=http://127.0.0.1:PORT/
 export KYLINDRIVER_E2E_CONTROL=http://127.0.0.1:PORT
 export KYLINDRIVER_CRED_STORE=memory
-export KYLINDRIVER_LIBRARY=build/windows-x64/release/stage/core/lib/windows/x64/kylindriver.dll
 ```
 
 `KYLINDRIVER_CRED_STORE=memory` keeps the fixture's throwaway credentials out

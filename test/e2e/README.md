@@ -54,7 +54,7 @@ is no longer the current host result.
 ## Rules encoded in the suite
 
 - The library is loaded from `build/<platform>/<config>/lib/` (packaged), pinned
-  through `KYLINDRIVER_LIBRARY` by `build.py test`.
+  through an explicit call-site library path by `build.py test`.
 - Credentials stay in the in-memory store (`KYLINDRIVER_CRED_STORE=memory`) —
   CI runners have no OS secure store.
 - All runtime output lands in `%TEMP%/KylinDriver/e2e/`, never in the repo.

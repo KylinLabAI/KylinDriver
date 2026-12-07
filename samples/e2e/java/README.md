@@ -14,10 +14,11 @@ bare desktop JDK.
 ```text
 --self-test                 accepted for the sample contract (the corpus always runs)
 --report <path>             write the report here (default build/reports/report-<platform>-<language>.json)
---probe-missing-library     XE-20's child: exit 2 when KYLINDRIVER_LIBRARY is unusable
+--probe-missing-library     XE-20's child: exit 2 when the explicit --library <path> is unusable
 ```
 
-The runner reads `KYLINDRIVER_LIBRARY`, `KYLINDRIVER_E2E_STUB`,
+The runner resolves the core through JNA `Native.load` from a code-source
+relative bundle path, and reads `KYLINDRIVER_E2E_STUB`,
 `KYLINDRIVER_E2E_CONTROL`, `KYLINDRIVER_CASE_LIST`, `KYLINDRIVER_PLATFORM`,
 `KYLINDRIVER_SAMPLE_LANGUAGE` and `KYLINDRIVER_REPORT_PATH`-style paths through
 `--report`. Set `KYLINDRIVER_CRED_STORE=memory` before running: the core owns

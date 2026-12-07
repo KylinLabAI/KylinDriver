@@ -23,7 +23,6 @@ String _libName() => Platform.isMacOS
         : 'libkylindriver.so';
 
 bool get _nativePresent {
-  if (Platform.environment.containsKey('KYLINDRIVER_LIBRARY')) return true;
   for (final p in [
     '../../target/debug/${_libName()}',
     '../../target/release/${_libName()}',
@@ -31,6 +30,13 @@ bool get _nativePresent {
     'target/release/${_libName()}',
   ]) {
     if (File(p).existsSync()) return true;
+  }
+  for (final build in [Directory('../../build'), Directory('build')]) {
+    if (!build.existsSync()) continue;
+    for (final slice in build.listSync().whereType<Directory>()) {
+      if (File('${slice.path}/release/lib/${_libName()}').existsSync()) return true;
+      if (File('${slice.path}/debug/lib/${_libName()}').existsSync()) return true;
+    }
   }
   return false;
 }

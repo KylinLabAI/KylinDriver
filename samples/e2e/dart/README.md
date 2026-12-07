@@ -32,7 +32,6 @@ python test/e2e/sample_stub.py --json
 export KYLINDRIVER_E2E_STUB=http://127.0.0.1:PORT/
 export KYLINDRIVER_E2E_CONTROL=http://127.0.0.1:PORT
 export KYLINDRIVER_CRED_STORE=memory
-export KYLINDRIVER_LIBRARY=build/windows-x64/release/stage/core/lib/windows/x64/kylindriver.dll
 
 flutter pub get
 dart run bin/kylindriver_e2e.dart --self-test \
@@ -41,7 +40,7 @@ dart run bin/kylindriver_e2e.dart --self-test \
 
 `--self-test` is accepted for parity with the other runners; running the corpus
 is the self-test. `--probe-missing-library` is the child mode used by `XE-20`:
-it opens the library named by `KYLINDRIVER_LIBRARY` and exits `2` when that
+it opens the library passed via `--library <path>` and exits `2` when that
 fails.
 
 Exit codes match the Java runner: `0` all cases passed, `1` at least one case
@@ -59,7 +58,6 @@ list, unloadable core).
 | `KYLINDRIVER_PLATFORM` | host | `platform` field, e.g. `windows-x64`, `android-arm64` |
 | `KYLINDRIVER_CORE_VERSION` | `unknown` | `core_version` field |
 | `KYLINDRIVER_CRED_STORE` | — | Set to `memory`; anything else prints a warning |
-| `KYLINDRIVER_LIBRARY` | platform loader | Explicit path to the native library |
 
 Flutter apps have no process environment on mobile, so `KYLINDRIVER_E2E_STUB`,
 `KYLINDRIVER_E2E_CONTROL`, `KYLINDRIVER_CASE_LIST`, `KYLINDRIVER_PLATFORM`,
@@ -93,8 +91,8 @@ python test/runners/report.py diff --mode xl01 \
   (`XE-03`), and `XE-09`'s explicit-capacity reads.
 - SHA-256 is implemented locally so the report hashes do not need a crypto
   package.
-- `XE-20` reruns this executable with `KYLINDRIVER_LIBRARY` pointing at a
-  missing path and asserts exit code `2` plus a message naming that path. On
+- `XE-20` reruns this executable with `--library <path>` pointing at a missing
+  path and asserts exit code `2` plus a message naming that path. On
   iOS and Android, where the OS does not let an app spawn a Dart VM child, the
   same probe runs in a fresh isolate and maps a failed load to exit code `2`;
   the assertion is unchanged.

@@ -446,7 +446,7 @@ final class IntegrationTests: XCTestCase {
         let dir = dataDir.appendingPathComponent("explicit", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let explicit = try StorageClient(StorageClient.Configuration(
-            dataDir: dir.path, intervalMs: 0, libraryPath: AbiTable.libraryPath()))
+            dataDir: dir.path, intervalMs: 0, libraryPath: try AbiTable.libraryPath()))
         defer { try? explicit.close() }
 
         XCTAssertEqual(explicit.coreVersion(), try coreVersion())

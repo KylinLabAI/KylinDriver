@@ -89,9 +89,10 @@ swift run sample-ios-test --self-test --report /tmp/report-sample-ios-swift.json
 ```
 
 Environment variables are the shared runner's (`KYLINDRIVER_E2E_STUB`,
-`KYLINDRIVER_E2E_CONTROL`, `KYLINDRIVER_LIBRARY`, `KYLINDRIVER_CASE_LIST`,
+`KYLINDRIVER_E2E_CONTROL`, `KYLINDRIVER_CASE_LIST`,
 `KYLINDRIVER_SAMPLE_LANGUAGE`, `KYLINDRIVER_PLATFORM`,
-`KYLINDRIVER_CORE_VERSION`, `KYLINDRIVER_CRED_STORE`). Without
+`KYLINDRIVER_CORE_VERSION`, `KYLINDRIVER_CRED_STORE`). No module-location
+environment variable is used. Without
 `KYLINDRIVER_CASE_LIST` the runner uses `test/case_lists/core.json` from the
 current directory, then the checkout it was compiled from.
 

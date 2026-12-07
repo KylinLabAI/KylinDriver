@@ -189,13 +189,13 @@ static const char *exe_directory(void) {
 #endif
 }
 
-/* The consumer-facing override every binding honors, then the packaged slice
- * beside the executable (`build/<platform>/<config>/lib` is copied next to a
- * sample by its CMake project). */
-static int api_load(kd_api *api, char *searched, size_t searched_cap) {
+/* An explicit call-site path is exclusive; otherwise the app-owned slice is
+ * loaded from beside the executable (`build/<platform>/<config>/lib` is copied
+ * next to a sample by its CMake project). */
+static int api_load(kd_api *api, const char *explicit_path,
+                    char *searched, size_t searched_cap) {
     char beside[KD_PATH];
     char maybe[KD_PATH];
-    const char *explicit_path = getenv("KYLINDRIVER_LIBRARY");
     snprintf(beside, sizeof(beside), "%s/%s", exe_directory(), kernel_library_name());
 
     api->lib = NULL;
@@ -2761,49 +2761,28 @@ static int kd_xe20(kd_env *env) {
     char root[KD_PATH];
     char hidden[KD_PATH];
     char capture[KD_PATH];
-    char command[KD_PATH * 3];
-    char saved[KD_PATH];
-    int had_saved = 0;
+    char command[KD_PATH * 4];
     int rc = 1;
 
     kd_scratch(env, "xe20", root);
     snprintf(hidden, sizeof(hidden), "%s/lib/libkylindriver-not-there", root);
     snprintf(capture, sizeof(capture), "%s-stderr.txt", root);
 
-    const char *current = getenv("KYLINDRIVER_LIBRARY");
-    if (current != NULL && current[0] != '\0') {
-        snprintf(saved, sizeof(saved), "%s", current);
-        had_saved = 1;
-    }
 #ifdef _WIN32
-    _putenv_s("KYLINDRIVER_LIBRARY", hidden);
     /* Redirect the parent's stderr so the spawned child inherits the file
      * handle; `system()` would need cmd.exe quoting that breaks on some
      * paths. */
     freopen(capture, "w", stderr);
     intptr_t status = _spawnl(_P_WAIT, g_exe, g_exe, "--probe-missing-library",
-                              (char *)NULL);
+                              "--library", hidden, (char *)NULL);
     freopen("CON", "w", stderr);
     int exit_code = (int)status;
 #else
-    setenv("KYLINDRIVER_LIBRARY", hidden, 1);
-    snprintf(command, sizeof(command), "\"%s\" --probe-missing-library > \"%s\" 2>&1", g_exe,
-             capture);
+    snprintf(command, sizeof(command),
+             "\"%s\" --probe-missing-library --library \"%s\" > \"%s\" 2>&1",
+             g_exe, hidden, capture);
     int status = system(command);
     int exit_code = (status >= 0 && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
-#endif
-#ifdef _WIN32
-    if (had_saved) {
-        _putenv_s("KYLINDRIVER_LIBRARY", saved);
-    } else {
-        _putenv_s("KYLINDRIVER_LIBRARY", "");
-    }
-#else
-    if (had_saved) {
-        setenv("KYLINDRIVER_LIBRARY", saved, 1);
-    } else {
-        unsetenv("KYLINDRIVER_LIBRARY");
-    }
 #endif
 
     size_t text_len = 0;
@@ -3016,16 +2995,19 @@ int kd_e2e_main(int argc, char **argv) {
     snprintf(g_exe, sizeof(g_exe), "%s", argv[0]);
 #endif
     const char *report_arg = NULL;
+    const char *library_arg = NULL;
     int probe_missing = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            printf("usage: %s --self-test [--report <path>]\n", argv[0]);
+            printf("usage: %s --self-test [--report <path>] [--library <path>]\n", argv[0]);
             printf("environment: KYLINDRIVER_E2E_STUB, KYLINDRIVER_E2E_CONTROL, "
-                   "KYLINDRIVER_LIBRARY, KYLINDRIVER_CASE_LIST\n");
+                   "KYLINDRIVER_CASE_LIST\n");
             return 0;
         }
         if (strcmp(argv[i], "--probe-missing-library") == 0) {
             probe_missing = 1;
+        } else if (strcmp(argv[i], "--library") == 0 && i + 1 < argc) {
+            library_arg = argv[++i];
         } else if (strcmp(argv[i], "--report") == 0 && i + 1 < argc) {
             report_arg = argv[++i];
         }
@@ -3033,7 +3015,7 @@ int kd_e2e_main(int argc, char **argv) {
     char searched[KD_PATH];
     kd_api api;
     memset(&api, 0, sizeof(api));
-    if (api_load(&api, searched, sizeof(searched)) != 0) {
+    if (api_load(&api, library_arg, searched, sizeof(searched)) != 0) {
         fprintf(stderr, "cannot load the KylinDriver slice; searched: %s\n", searched);
         return 2;
     }

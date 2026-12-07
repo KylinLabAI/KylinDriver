@@ -20,8 +20,12 @@ func argument(_ name: String) -> String? {
 }
 
 if arguments.contains("--probe-missing-library") {
+    guard let library = argument("--library"), !library.isEmpty else {
+        FileHandle.standardError.write(Data("--library is required for --probe-missing-library\n".utf8))
+        exit(2)
+    }
     do {
-        try probeMissingLibrary()
+        try probeMissingLibrary(libraryPath: library)
         exit(0)
     } catch {
         // The message names the path that was looked for (XE-20 asserts that).

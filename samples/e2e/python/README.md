@@ -31,7 +31,6 @@ environment fallback, `KYLINDRIVER_PLATFORM` overrides the slug.
 | Variable | Required | Meaning |
 |---|---|---|
 | `KYLINDRIVER_E2E_STUB` | yes | WebDAV base URL printed by `test/e2e/sample_stub.py` |
-| `KYLINDRIVER_LIBRARY` | no | explicit path to the core library (defaults to the local build) |
 | `KYLINDRIVER_CRED_STORE` | no | set to `memory` to keep fixture credentials out of the OS store |
 | `KYLINDRIVER_CORE_VERSION` / `KYLINDRIVER_WRAPPER_VERSION` | no | report host fields |
 

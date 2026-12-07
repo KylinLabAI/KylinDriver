@@ -1401,9 +1401,7 @@ class E2ERunner {
       try {
         final process = await Process.start(
           Platform.resolvedExecutable,
-          _childArguments(),
-          environment: <String, String>{'KYLINDRIVER_LIBRARY': hidden},
-          includeParentEnvironment: true,
+          _childArguments(hidden),
         );
         final stderrFuture = process.stderr.transform(utf8.decoder).join();
         final stdoutFuture = process.stdout.drain<void>();
@@ -1426,7 +1424,7 @@ class E2ERunner {
     return _isolateMissingLibraryProbe(hidden);
   }
 
-  List<String> _childArguments() {
+  List<String> _childArguments(String hidden) {
     final executable = Platform.resolvedExecutable.toLowerCase();
     final isDartVm = executable.endsWith('dart') ||
         executable.endsWith('dart.exe') ||
@@ -1434,9 +1432,11 @@ class E2ERunner {
         executable.endsWith('dartaotruntime.exe');
     final script = Platform.script;
     if (isDartVm && script.scheme == 'file') {
-      return <String>[script.toFilePath(), '--probe-missing-library'];
+      return <String>[
+        script.toFilePath(), '--probe-missing-library', '--library', hidden,
+      ];
     }
-    return <String>['--probe-missing-library'];
+    return <String>['--probe-missing-library', '--library', hidden];
   }
 
   Future<({int exitCode, String stderr})> _isolateMissingLibraryProbe(

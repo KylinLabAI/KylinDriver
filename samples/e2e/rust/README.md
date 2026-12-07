@@ -26,13 +26,15 @@ Standard library only. The crate owns:
 
 | Variable | Meaning |
 | --- | --- |
-| `KYLINDRIVER_LIBRARY` | packaged slice path (authoritative) |
 | `KYLINDRIVER_E2E_STUB` | WebDAV base URL from `test/e2e/sample_stub.py` |
 | `KYLINDRIVER_E2E_CONTROL` | control-channel URL from the same stub |
 | `KYLINDRIVER_CASE_LIST` | corpus path, default `test/case_lists/core.json` |
 | `KYLINDRIVER_REPORT_PATH` | report path when `--report` is omitted |
 | `KYLINDRIVER_PLATFORM` | report platform slug, derived from the target when unset |
 | `KYLINDRIVER_SAMPLE_LANGUAGE` | report language, default `rust` |
+
+The packaged slice is passed as an explicit `--library <path>`; no module-location
+environment variable is read.
 
 The WebDAV fixture is never embedded: start `test/e2e/sample_stub.py --json` and
 pass the two URLs. Credentials are always `alice` / `app-password`.

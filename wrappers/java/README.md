@@ -28,11 +28,11 @@ Artifacts land under `build/java/` so `build/` stays the single artifact root.
 
 ## Load
 
-`KYLINDRIVER_LIBRARY` is authoritative and must point at the packaged slice
-(`kylindriver.dll`, `libkylindriver.dylib` or `libkylindriver.so`). A path that
-does not exist fails hard - there is no pure-Java fallback. When the variable
-is unset the loader also checks `-Dkylindriver.library`, the directory of this
-jar, `<jar dir>/lib/`, and the `jna.library.path` entries.
+The loader resolves the packaged slice (`kylindriver.dll`,
+`libkylindriver.dylib` or `libkylindriver.so`) from the jar's code-source
+directory, `<jar dir>/lib/`, or the app-owned `build/<slug>/<config>/{bin,lib}/`
+bundle. An explicit call-site path is exclusive and a missing file fails hard —
+there is no pure-Java fallback and no module-location environment variable.
 
 ```java
 StorageClient client = StorageClient.open(new StorageClient.Config("/tmp/kd"));

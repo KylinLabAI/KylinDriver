@@ -8,15 +8,16 @@ Android and OHOS. It is not a product UI.
 
 ## How it consumes the SDK
 
-`build.rs` resolves the prebuilt core in this order (never a build-tree binary
-from `build/` — `scripts/build.py e2e`: "never trusts a build-tree binary"):
+`build.rs` resolves the prebuilt core from app-owned paths declared in
+`ci/module-contract.json`:
 
-1. `KYLINDRIVER_LIB_DIR` — explicit directory override (must contain
-   `include/kylindriver.h` + the library).
-2. `vendor/kylindriver` — the git-ignored dev link created by `kyart link`
+1. `vendor/kylindriver` — the git-ignored dev link created by `kyart link`
    (Local SDK Co-Dev Loop). **This is the development path.**
-3. Release mode — the published `kylinartifacts.json` manifest; wired at the
-   co-dev loop exit gate (TODO-002, v0.1.0-rc1 pre-release).
+2. `build/<platform>/<config>/` — the local app-owned bundle produced by
+   `scripts/build.py`.
+
+No module-location environment variable is read. The strict external-consumer
+E2E lane still uses published artifacts, never a build-tree binary.
 
 ### Local SDK Co-Dev Loop (development)
 

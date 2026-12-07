@@ -28,8 +28,8 @@ fallbacks.
   is required)
 - `build/include/kylindriver.h` and `build/<slug>/<config>/lib/libkylindriver.*`
   from `python3 scripts/build.py build --lang rust`
-- `CGO_LDFLAGS=-L<libdir>` and `LD_LIBRARY_PATH`/`DYLD_LIBRARY_PATH` pointing at
-  that lib directory (what `wrappers/go/test.sh` sets)
+- `CGO_LDFLAGS=-L<libdir>`; `wrappers/go/test.sh` links the binary with
+  `-Wl,-rpath` against a temporary bundle of that lib directory
 
 ## Environment
 

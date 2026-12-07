@@ -32,8 +32,8 @@ os-arch binaries, and a pure-Go wrapper would have to reimplement the ABI.
   `lib/` directory is the same place). Point `CGO_LDFLAGS` at that `lib/`.
 
 `test.sh` runs `python3 scripts/build.py build` once when either artifact is
-missing, and exports `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` so the test binary
-finds the library without touching a system path.
+missing, and links the test binary with `-Wl,-rpath` against a temporary bundle
+so it finds the library without touching a system path.
 
 ## Quick start
 

@@ -22,21 +22,19 @@ That writes `build/<os-arch>/release/lib/libkylindriver.{dll,so,dylib}`.
 cd examples/dart_with_core
 dart pub get
 
-KYLINDRIVER_LIBRARY=<repo>/build/<os-arch>/release/lib/libkylindriver.dll \
-  dart run bin/main.dart ./kd-data
+dart run bin/main.dart ./kd-data
 ```
 
 Add the WebDAV round-trip:
 
 ```bash
-KYLINDRIVER_LIBRARY=<repo>/build/<os-arch>/release/lib/libkylindriver.dll \
-  dart run bin/main.dart ./kd-data https://nas.example/dav/ alice app-password
+dart run bin/main.dart ./kd-data https://nas.example/dav/ alice app-password
 ```
 
-`KYLINDRIVER_LIBRARY` is required so the example never silently picks up a
-build-tree or stale copy. The endpoint must be a WebDAV collection URL. `kd_put`
-and `kd_delete` return before the network upload; the sync worker flushes in
-the background.
+The example resolves the native module from the app-owned `build/` bundle and
+never reads a module-location environment variable. The endpoint must be a
+WebDAV collection URL. `kd_put` and `kd_delete` return before the network
+upload; the sync worker flushes in the background.
 
 ## Why two Dart examples
 

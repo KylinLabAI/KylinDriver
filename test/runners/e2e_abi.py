@@ -15,7 +15,6 @@ languages, so the code itself is the evidence.
 from __future__ import annotations
 
 import ctypes
-import os
 from pathlib import Path
 
 import env
@@ -89,10 +88,12 @@ class LibraryMissing(RuntimeError):
 
 
 def load_library(library: str | Path | None = None) -> ctypes.CDLL:
-    # `KYLINDRIVER_LIBRARY` is the consumer-facing override every binding honors;
-    # honouring it here is what lets XE-20 hide the library from a child process.
-    override = library or os.environ.get("KYLINDRIVER_LIBRARY") or None
-    path = Path(override) if override else env.packaged_library()
+    """Load the bundled module, or a caller-supplied explicit path.
+
+    An explicit path is exclusive and never falls back; this is what lets XE-20
+    prove a wrong path fails closed without a module-location environment variable.
+    """
+    path = Path(library) if library is not None else env.packaged_library()
     if not path.is_file():
         raise LibraryMissing(f"packaged library not found at {path}")
     try:

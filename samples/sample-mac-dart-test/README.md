@@ -22,7 +22,7 @@ python scripts/build.py build --platform darwin-arm64 --lang rust
 
 The staged core slice is
 `build/darwin-arm64/release/stage/core/lib/darwin/arm64/libkylindriver.dylib`.
-Point `KYLINDRIVER_LIBRARY` at it.
+Pass it as the explicit call-site library path.
 
 ## 2. Start the stub and set the environment
 
@@ -31,7 +31,6 @@ python test/e2e/sample_stub.py --json
 export KYLINDRIVER_E2E_STUB=http://127.0.0.1:PORT/
 export KYLINDRIVER_E2E_CONTROL=http://127.0.0.1:PORT
 export KYLINDRIVER_CRED_STORE=memory
-export KYLINDRIVER_LIBRARY=build/darwin-arm64/release/stage/core/lib/darwin/arm64/libkylindriver.dylib
 ```
 
 ## 3. CLI (CI)
@@ -65,8 +64,7 @@ every control/stub request is denied:
 ```
 
 For a hardened release build the dylib must be signed and embedded; the E2E
-lane uses a debug build with `KYLINDRIVER_LIBRARY` set in the scheme's
-environment.
+lane uses a debug build with an explicit call-site library path.
 
 ## Verify the report
 

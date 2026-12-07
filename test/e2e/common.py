@@ -91,9 +91,8 @@ def runtime_dir(name: str) -> Path:
 
 
 def configure_headless_environment() -> None:
-    """Pin the in-memory credential store and the packaged library path."""
+    """Pin the credential store; module location comes from the app-owned bundle."""
     os.environ.setdefault("KYLINDRIVER_CRED_STORE", HEADLESS_CRED_STORE)
-    os.environ["KYLINDRIVER_LIBRARY"] = str(packaged_library())
     if str(REPO / "wrappers" / "python") not in sys.path:
         sys.path.insert(0, str(REPO / "wrappers" / "python"))
 
