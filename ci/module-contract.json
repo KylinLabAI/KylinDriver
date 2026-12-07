@@ -1,0 +1,72 @@
+{
+  "schema_version": "1.0.0",
+  "product": "kylindriver",
+  "version": "v0.1.0-rc1",
+  "environment_policy": {
+    "forbidden_module_locators": [
+      "KYLINDRIVER_LIBRARY",
+      "KYLINDRIVER_LIB_DIR",
+      "DYLD_LIBRARY_PATH",
+      "LD_LIBRARY_PATH",
+      "KYLINDRIVER_NAPI_ADDON"
+    ],
+    "rule": "The installed bundle owns every module. Resolve only from explicit call-site paths or executable/package-relative bundle paths; never read a module-location environment variable."
+  },
+  "modules": [
+    {
+      "id": "kylindriver-core",
+      "version_pin": "v0.1.0-rc1",
+      "kind": "published-native-module",
+      "platform_slices": [
+        "windows-x64",
+        "windows-arm64",
+        "darwin-x64",
+        "darwin-arm64",
+        "linux-x64",
+        "linux-arm64",
+        "ios-arm64",
+        "ios-sim-x64",
+        "ios-sim-arm64",
+        "android-arm64",
+        "ohos-arm64",
+        "wasm32"
+      ],
+      "binding": "C ABI; consumed through ctypes, N-API, dart:ffi, JNA, JNI, Swift dlopen, cgo, Rust extern declarations and the OHOS NAPI shim",
+      "native_file": {
+        "windows-*": "kylindriver.dll",
+        "darwin-*": "libkylindriver.dylib",
+        "ios-*": "libkylindriver.a",
+        "linux-*": "libkylindriver.so",
+        "android-*": "libkylindriver.so",
+        "ohos-*": "libkylindriver.so",
+        "wasm32": "kylindriver.wasm"
+      },
+      "dev_materialization_path": "build/<platform>/<config>/lib/ and build/<platform>/<config>/stage/core/lib/<os>/<arch>/",
+      "build_stage_path": "build/<platform>/<config>/{bin,lib,stage/core/lib/<os>/<arch>}/; Windows kylindriver.dll is co-located in bin/",
+      "install_path": "<bundle>/bin/kylindriver.dll on Windows; <bundle>/lib/<native_file> on Unix; <bundle>/jni/<abi>/<native_file> on Android; <bundle>/Frameworks/KylinDriver.xcframework/ios-arm64/<native_file> on iOS; <bundle>/libs/<abi>/<native_file> on OHOS",
+      "runtime_resolver": "Explicit bundle-relative path passed to the platform loader: Windows app-local DLL beside the executable, macOS @loader_path/@rpath, Linux $ORIGIN/../lib, mobile package native-library paths; no system environment locator and no global-system-library fallback",
+      "integrity_proof": "test/e2e/consumer/kylinartifacts.lock and test/e2e/consumer/published-assets.json pin v0.1.0-rc1 asset sha256; scripts/build.py write_product_metadata records sha256 for every staged file"
+    },
+    {
+      "id": "jna",
+      "version_pin": "5.14.0",
+      "kind": "language-binding",
+      "platform_slices": [
+        "windows-x64",
+        "windows-arm64",
+        "darwin-x64",
+        "darwin-arm64",
+        "linux-x64",
+        "linux-arm64",
+        "android-arm64"
+      ],
+      "binding": "JNA used by wrappers/java to call the kylindriver-core C ABI",
+      "native_file": "jnidispatch loaded by JNA from the pinned jar; no separate app-owned runtime file",
+      "dev_materialization_path": "the Gradle dependency cache declared by wrappers/java/build.gradle",
+      "build_stage_path": "the wrappers/java classpath; never a wrapper-local native copy",
+      "install_path": "<bundle>/lib/jna-5.14.0.jar with the app-owned native core module",
+      "runtime_resolver": "Native.load with an absolute path derived from the wrapper code source or package resource; no user-managed environment variable",
+      "integrity_proof": "wrappers/java/build.gradle pins net.java.dev.jna:jna:5.14.0"
+    }
+  ]
+}

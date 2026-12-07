@@ -17,8 +17,8 @@ and lets the Rust core do the work. That is the whole integration contract.
   python scripts/build.py build
   ```
 
-  The wrapper resolves the library from `KYLINDRIVER_LIBRARY`, then
-  `target/release`, then `build/<os-arch>/release/lib` (see the wrapper README).
+  The wrapper resolves the library from the app-owned package/build bundle
+  declared in `ci/module-contract.json` (see the wrapper README).
 
 ## Run
 

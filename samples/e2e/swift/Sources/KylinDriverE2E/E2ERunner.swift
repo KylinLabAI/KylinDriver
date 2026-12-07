@@ -117,10 +117,15 @@ public struct E2EReport: Sendable {
     }
 }
 
-/// `XE-20`'s child process: force one library load and report the failure.
-/// The message must name the path that was looked for.
-public func probeMissingLibrary() throws {
-    _ = try coreVersion()
+/// `XE-20`'s child process: force one exclusive explicit-path load and report
+/// the failure. The message must name the path that was looked for.
+public func probeMissingLibrary(libraryPath: String) throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("KylinDriver/xe20-probe-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let client = try StorageClient(StorageClient.Configuration(
+        dataDir: dir.path, intervalMs: 0, libraryPath: libraryPath))
+    _ = client.coreVersion()
 }
 
 // MARK: - Runner
@@ -783,10 +788,7 @@ public final class E2ERunner {
         let executable = Bundle.main.executablePath ?? CommandLine.arguments[0]
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["--probe-missing-library"]
-        var environment = ProcessInfo.processInfo.environment
-        environment["KYLINDRIVER_LIBRARY"] = hidden.path
-        process.environment = environment
+        process.arguments = ["--probe-missing-library", "--library", hidden.path]
         let stderrPipe = Pipe()
         process.standardError = stderrPipe
         process.standardOutput = Pipe()

@@ -20,8 +20,8 @@ python scripts/build.py build --platform linux-x64 --lang rust
 ```
 
 The staged core slice is
-`build/linux-x64/release/stage/core/lib/linux/x64/libkylindriver.so`. Point
-`KYLINDRIVER_LIBRARY` at it.
+`build/linux-x64/release/stage/core/lib/linux/x64/libkylindriver.so`. Pass it as
+the explicit call-site library path.
 
 ## 2. Start the stub and set the environment
 
@@ -30,7 +30,6 @@ python test/e2e/sample_stub.py --json
 export KYLINDRIVER_E2E_STUB=http://127.0.0.1:PORT/
 export KYLINDRIVER_E2E_CONTROL=http://127.0.0.1:PORT
 export KYLINDRIVER_CRED_STORE=memory
-export KYLINDRIVER_LIBRARY=build/linux-x64/release/stage/core/lib/linux/x64/libkylindriver.so
 ```
 
 ## 3. CLI (CI)

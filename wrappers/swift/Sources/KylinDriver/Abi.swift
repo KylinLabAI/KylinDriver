@@ -155,20 +155,16 @@ struct AbiTable {
         return resolved
     }
 
-    /// Library discovery, same rules as the Dart and Python wrappers: an
-    /// explicit `KYLINDRIVER_LIBRARY` wins, then the in-repo build outputs, then
-    /// the frameworks directory of the host bundle (where a shipped app puts
-    /// the dylib), then the platform loader path.
-    static func libraryPath() -> String {
-        if let override = ProcessInfo.processInfo.environment["KYLINDRIVER_LIBRARY"],
-           !override.isEmpty {
-            return override
-        }
+    /// Library discovery from app-owned build/package paths only. An explicit
+    /// path supplied by the caller is handled by `KdLibrary.table(libraryPath:)`.
+    static func libraryPath() throws -> String {
         let name = "libkylindriver.dylib"
+        var searched: [String] = []
         let cwd = FileManager.default.currentDirectoryPath
         for root in [cwd, rootPath()] {
             for profile in ["release", "debug"] {
                 let candidate = root + "/target/\(profile)/" + name
+                searched.append(candidate)
                 if FileManager.default.fileExists(atPath: candidate) { return candidate }
             }
             let buildRoot = root + "/build"
@@ -177,19 +173,28 @@ struct AbiTable {
             for dir in dirs {
                 for profile in ["release", "debug"] {
                     let nested = buildRoot + "/" + dir + "/" + profile + "/lib/" + name
+                    searched.append(nested)
                     if FileManager.default.fileExists(atPath: nested) { return nested }
                 }
                 let candidate = buildRoot + "/" + dir + "/" + name
+                searched.append(candidate)
                 if FileManager.default.fileExists(atPath: candidate) { return candidate }
             }
         }
-        // A host app that embeds the dylib cannot set an env var in the App
-        // Store, and dyld does not search the bundle for a bare name.
+        // A shipped app embeds the dylib in its own Frameworks directory; dyld
+        // does not search there for a bare name.
         for base in [Bundle.main.privateFrameworksURL, Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks")] {
-            if let candidate = base?.appendingPathComponent(name).path,
-               FileManager.default.fileExists(atPath: candidate) { return candidate }
+            if let candidate = base?.appendingPathComponent(name).path {
+                searched.append(candidate)
+                if FileManager.default.fileExists(atPath: candidate) { return candidate }
+            }
         }
-        return name
+        throw KylinDriverError(
+            code: KdCode.providerUnavailable,
+            message: "native module kylindriver-core (\(name)) was not found in the app-owned "
+                + "bundle. Searched: " + searched.joined(separator: ", "),
+            operation: "module-contract"
+        )
     }
 
     /// Two levels above the package root (`wrappers/swift`), i.e. the repo root
@@ -229,7 +234,8 @@ enum KdLibrary {
         #if os(iOS)
         let result = Result { try AbiTable.loadStatic() }
         #else
-        let result = Result { try AbiTable.load(path: key.isEmpty ? AbiTable.libraryPath() : key) }
+        let result = Result { try AbiTable.load(path: key.isEmpty ? try AbiTable.libraryPath() : key) }
+
         #endif
         lock.lock()
         cached[key] = result

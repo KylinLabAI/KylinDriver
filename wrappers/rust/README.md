@@ -27,8 +27,9 @@ let module = LoadLibraryA(c"kylindriver.dll".as_ptr()); // or dlopen on POSIX
 let put: kd::KdPutFn = std::mem::transmute(GetProcAddress(module, c"kd_put".as_ptr()));
 ```
 
-`KYLINDRIVER_LIBRARY` is the consumer-facing override every binding honors. The
-24 core symbols are listed in `../cpp/README.md` and in `test/runners/e2e_abi.py`.
+The consumer passes a bundle-relative explicit path to the loader; no
+module-location environment variable is read. The 24 core symbols are listed in
+`../cpp/README.md` and in `test/runners/e2e_abi.py`.
 
 Direct linking uses the `extern "C"` declarations at the bottom of
 `src/lib.rs`; the crate deliberately carries no `#[link]` attribute, so a binary

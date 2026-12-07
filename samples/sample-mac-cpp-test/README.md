@@ -14,8 +14,8 @@ cmake --build build/samples/sample-mac-cpp-test
 ```
 
 The packaged `libkylindriver.dylib` is copied next to the executable. To point
-at another slice set `KYLINDRIVER_LIBRARY` (the runtime loader treats it as
-authoritative and fails hard when it is wrong - see `XE-20`).
+at another slice pass an explicit `--library <path>` (the runtime loader treats
+it as authoritative and fails hard when it is wrong - see `XE-20`).
 
 ## Run
 

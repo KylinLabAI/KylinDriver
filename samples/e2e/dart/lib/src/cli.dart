@@ -12,11 +12,15 @@ import 'e2e_runner.dart';
 /// `E2ERunner.main`.
 Future<int> runE2eCli(List<String> args) async {
   if (args.contains('--probe-missing-library')) {
-    // XE-20's child mode: the environment points KYLINDRIVER_LIBRARY at a path
-    // that does not exist, so opening the library must fail with a message
-    // that names it.
+    // XE-20's child mode: an exclusive explicit path does not exist, so opening
+    // the library must fail with a message that names it.
+    final library = _argument(args, '--library');
+    if (library == null || library.isEmpty) {
+      stderr.writeln('--library is required for --probe-missing-library');
+      return 2;
+    }
     try {
-      KdBindings.open();
+      KdBindings.open(libraryPath: library);
     } catch (failure) {
       stderr.writeln(failure);
       return 2;

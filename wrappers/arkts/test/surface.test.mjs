@@ -221,7 +221,7 @@ test('CMake builds the shim against the OHOS NAPI library and the core slice', (
   assert.match(native, /find_library\(ace_napi libace_napi\.z\.so\)/);
   assert.match(native, /kylindriver_napi\.cpp/);
   assert.match(native, /CXX_STANDARD 17/);
-  assert.match(native, /KYLINDRIVER_LIB_DIR/);
+  assert.match(native, /KYLINDRIVER_BUNDLE_DIR/);
   assert.match(native, /NAMES kylindriver/);
   assert.match(native, /OUTPUT_NAME "kylindriver_napi"/);
 });

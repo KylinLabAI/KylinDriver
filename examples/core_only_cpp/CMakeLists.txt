@@ -34,18 +34,18 @@ if(WIN32)
         NO_DEFAULT_PATH
     )
     if(KYLINDRIVER_IMPORT_LIB)
-        set(KYLINDRIVER_LIBRARY "${KYLINDRIVER_IMPORT_LIB}")
+        set(KD_LINK_LIBRARY "${KYLINDRIVER_IMPORT_LIB}")
     endif()
 endif()
 
-if(NOT KYLINDRIVER_LIBRARY)
-    find_library(KYLINDRIVER_LIBRARY
+if(NOT KD_LINK_LIBRARY)
+    find_library(KD_LINK_LIBRARY
         NAMES kylindriver libkylindriver
         PATHS "${KD_LIBRARY_DIR}"
         NO_DEFAULT_PATH
     )
 endif()
-if(NOT KYLINDRIVER_LIBRARY)
+if(NOT KD_LINK_LIBRARY)
     message(FATAL_ERROR
         "libkylindriver was not found in ${KD_LIBRARY_DIR}. "
         "Build the core with `python scripts/build.py build` or pass "
@@ -60,7 +60,7 @@ endif()
 
 add_executable(kylindriver_core_only main.c)
 target_include_directories(kylindriver_core_only PRIVATE "${KD_INCLUDE_DIR}")
-target_link_libraries(kylindriver_core_only PRIVATE "${KYLINDRIVER_LIBRARY}")
+target_link_libraries(kylindriver_core_only PRIVATE "${KD_LINK_LIBRARY}")
 
 if(WIN32)
     # Keep the DLL next to the executable so the example runs from the build tree.

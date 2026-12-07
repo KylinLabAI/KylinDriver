@@ -32,6 +32,9 @@ import time
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import module_contract  # noqa: E402 — local stdlib-only helper beside this script
+
 PRODUCT = "kylindriver"
 # ── Lightweight run switches (Build Entry Contract improvement, B5) ──────────────
 # DRY_RUN makes run()/rmtree()/ensure_layout()/copy2() no-ops: the script can be run
@@ -290,9 +293,9 @@ LANG_TOOL_PROBES = {
     "kotlin": ("gradle", "gradlew", "kotlinc"),
 }
 
-# Every wrapper resolves the core through this override first; keep the hint the
-# same string the wrappers already read.
-ENVVAR = "KYLINDRIVER_LIBRARY"
+# Native module locations are owned by the installed bundle and declared in the
+# single contract; build/test never inject a module-location environment variable.
+MODULE_CONTRACT = REPO_ROOT / "ci" / "module-contract.json"
 
 # ── Repo constants ─────────────────────────────────────────────────────────────
 HEADER = BUILD_ROOT / "include" / "kylindriver.h"
@@ -1076,7 +1079,6 @@ def _conformance_suite(suite_dir, label, platform_slug, config):
     run([sys.executable, "-m", "unittest", "discover", "-s", str(suite_dir), "-v"],
         cwd=str(REPO_ROOT),
         env={"KYLINDRIVER_CRED_STORE": "memory",
-             "KYLINDRIVER_LIBRARY": str(lib),
              "KYLINDRIVER_CONFIG": config,
              "PYTHONIOENCODING": "utf-8"})
 
@@ -1104,7 +1106,6 @@ def e2e_suite(platform_slug, config):
     run([sys.executable, "-m", "unittest", "discover", "-s", str(E2E_TESTS), "-v"],
         cwd=str(REPO_ROOT),
         env={"KYLINDRIVER_CRED_STORE": "memory",
-             "KYLINDRIVER_LIBRARY": str(lib),
              "KYLINDRIVER_CONFIG": config,
              # The report names the lane's platform, not the host default, so a
              # cross/arm run writes the file the report gate looks for.
@@ -1259,6 +1260,8 @@ def _rust_build(base, platform_slug, config, allow_cross=False):
         fail("expected library was not produced: %s" % lib)
     _copy(lib, base / "lib" / lib.name)
     if platform_slug.startswith("windows"):
+        # Windows uses the app-local DLL search: co-locate with the executable.
+        _copy(lib, base / "bin" / lib.name)
         # C/go consumers link against the import library, not just the DLL.
         import_lib = out / (lib.name + ".lib")
         if import_lib.is_file():
@@ -1455,9 +1458,10 @@ def _wrapper_test(lang, base, platform_slug, config, version):
            "KYLINDRIVER_CONFIG": config}
     lib = base / "lib" / library_name(platform_slug)
     # A static `.a` slice (iOS XCFramework) is not loadable by a desktop wrapper
-    # suite; only a shared library can feed `KYLINDRIVER_LIBRARY`.
-    if lib.is_file() and lib.suffix in (".dylib", ".so", ".dll"):
-        env["KYLINDRIVER_LIBRARY"] = str(lib)
+    # suite. Wrappers resolve the shared module from their own bundle-relative
+    # paths; no module-location environment variable is injected.
+    if lib.is_file() and lib.suffix not in (".dylib", ".so", ".dll"):
+        log("  wrapper suites cannot native-load static slice %s" % lib)
     # Phase 0 (`sdk-wrapper-e2e-plan.md` §6): every desktop suite emits the shared
     # report so `test` can diff each language against the ABI reference.
     target = _report_target(platform_slug, lang)
@@ -1555,7 +1559,7 @@ def _arkts_build(base, platform_slug, config, allow_cross=False):
          "-DCMAKE_TOOLCHAIN_FILE=%s" % toolchain,
          "-DOHOS_ARCH=arm64-v8a",
          "-DCMAKE_BUILD_TYPE=%s" % ("Release" if config == "release" else "Debug"),
-         "-DKYLINDRIVER_LIB_DIR=%s" % out])
+         "-DKYLINDRIVER_BUNDLE_DIR=%s" % out])
     run(["cmake", "--build", str(build)])
     shim = build / "libkylindriver_napi.so"
     if not shim.is_file():
@@ -1686,6 +1690,7 @@ def asset_name(version, platform_slug, ext, language=None):
 
 def cmd_build(args):
     """ScriptContract §2.1: by default build only the host platform; artifacts land in build/<p>/<c>/."""
+    module_contract.validate_contract(MODULE_CONTRACT)
     if getattr(args, "e2e", False):
         return e2e_consumer_stage(args, True)
     langs = ordered_langs(select_langs(args.lang, args.strict, "build"))
@@ -1710,13 +1715,15 @@ def cmd_build(args):
     log("build %s %s %s (%s)" % (PRODUCT, version, platform_slug, args.config))
     for lang in langs:
         run_step(lang, "build", root, platform_slug, args.config, version, args.allow_cross)
-    # after build, must print the local direct-connect environment variable hint (ScriptContract §2.1 / Consumption §3)
-    log("%s=%s" % (ENVVAR, root / "lib"))
+    # The bundle path is printed as information only; no module-location variable
+    # is required or injected by this entry point.
+    log("bundled native module directory: %s" % (root / "lib"))
     return 0
 
 
 def cmd_test(args):
     """ScriptContract §2.2: per-language smoke + cross-language conformance (mandatory CI gate)."""
+    module_contract.validate_contract(MODULE_CONTRACT)
     if getattr(args, "e2e", False):
         return e2e_consumer_stage(args, False)
     standards_suites()

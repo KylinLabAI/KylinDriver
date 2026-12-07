@@ -134,39 +134,58 @@ def _library_names() -> list[str]:
     return ["libkylindriver.so"]
 
 
-def _candidate_paths() -> list[Path]:
-    candidates: list[Path] = []
-    override = os.environ.get("KYLINDRIVER_LIBRARY")
-    if override:
-        candidates.append(Path(override))
+def _repo_contract():
+    """Import the shared contract helper when running from a source checkout."""
+    here = Path(__file__).resolve()
+    scripts = here.parents[3] / "scripts"
+    if not (scripts / "module_contract.py").is_file():
+        return None
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    import module_contract
+    return module_contract
 
+
+def _candidate_paths() -> list[Path]:
     here = Path(__file__).resolve()
     repo = here.parents[3]  # wrappers/python/kylindriver/_ffi.py -> repo root
-    names = _library_names()
+    config = os.environ.get("KYLINDRIVER_CONFIG", "release") or "release"
+    contract = _repo_contract()
+    candidates: list[Path] = []
+    if contract is not None:
+        candidates.extend(contract.bundle_candidates(root=repo, config=config))
+    # Installed wheels carry the native module in the package or its parent
+    # package; both are app-owned locations derived from this file.
+    for name in _library_names():
+        candidates.extend([
+            here.parent / name,
+            here.parent.parent / name,
+            repo / "lib" / name,
+        ])
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in candidates:
+        if path not in seen:
+            seen.add(path)
+            unique.append(path)
+    return unique
 
-    for profile in ("release", "debug"):
-        for name in names:
-            candidates.append(repo / "target" / profile / name)
 
-    build_root = repo / "build"
-    if build_root.is_dir():
-        for child in sorted(build_root.iterdir()):
-            if child.is_dir():
-                for profile in ("release", "debug"):
-                    for name in names:
-                        candidates.append(child / profile / "lib" / name)
-                for name in names:
-                    candidates.append(child / name)
+def load_library(explicit_path: str | Path | None = None) -> ctypes.CDLL:
+    """Load the app-owned native module, or fail closed with actionable paths."""
+    contract = _repo_contract()
+    if explicit_path is not None:
+        path = Path(explicit_path)
+        if not path.is_file():
+            raise OSError(
+                "native module kylindriver-core not found at explicit path %s; "
+                "no fallback is attempted" % path)
+        candidates = [path]
+    else:
+        candidates = _candidate_paths()
 
-    for name in names:
-        candidates.append(here.parent / name)
-    return candidates
-
-
-def load_library() -> ctypes.CDLL:
-    """Load ``libkylindriver`` from ``KYLINDRIVER_LIBRARY`` or a local build."""
     errors: list[str] = []
-    for path in _candidate_paths():
+    for path in candidates:
         if not path.is_file():
             continue
         try:
@@ -177,12 +196,15 @@ def load_library() -> ctypes.CDLL:
         _declare(library)
         return library
 
-    searched = "\n".join(f"  {path}" for path in _candidate_paths())
+    searched = "\n".join(f"  {path}" for path in candidates)
     detail = f"\nloader errors:\n{chr(10).join(errors)}" if errors else ""
+    expected = contract.native_file() if contract is not None else ", ".join(_library_names())
     raise OSError(
-        "libkylindriver was not found. Build it with "
-        "`python scripts/build.py build` or set KYLINDRIVER_LIBRARY."
-        f"\nsearched:\n{searched}{detail}"
+        "native module kylindriver-core (%s) was not found in the app-owned bundle. "
+        "Build it with `python scripts/build.py build` or install the packaged "
+        "app; module-location environment variables are not used."
+        % expected
+        + f"\nsearched:\n{searched}{detail}"
     )
 
 

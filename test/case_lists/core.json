@@ -221,7 +221,7 @@
       {
         "id": "XE-20",
         "title": "No pure-language fallback",
-        "steps": "with the native library hidden, the process exits 2 and names the library it looked for; it never reads or writes content",
+        "steps": "with an explicit nonexistent native-module path, the process exits 2 and names the path it looked for; it never reads or writes content",
         "expect": { "exit_code": 2 }
       }
     ]

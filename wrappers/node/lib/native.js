@@ -33,9 +33,6 @@ function addonCandidates() {
     // Node uses the same extension on every platform.
     const name = 'kylindriver_napi.node';
     const list = [];
-    if (process.env.KYLINDRIVER_NAPI_ADDON) {
-        list.push(process.env.KYLINDRIVER_NAPI_ADDON);
-    }
     list.push(path.join(PACKAGE_ROOT, 'build', 'napi', name));
     // An extra, unmanaged location: a packager may drop the addon here, and the
     // repo's build script deliberately does not — `test.sh` builds next to the
@@ -46,9 +43,6 @@ function addonCandidates() {
 
 function coreCandidates() {
     const list = [];
-    if (process.env.KYLINDRIVER_LIBRARY) {
-        list.push(process.env.KYLINDRIVER_LIBRARY);
-    }
     const names = coreLibraryNames();
     for (const profile of ['release', 'debug']) {
         for (const name of names) {
@@ -98,12 +92,13 @@ let state = null;
  * `open()` is idempotent in the shim, but the search runs only once so a second
  * call cannot quietly bind a different core binary than the first one did.
  */
-function load() {
+function load(explicitCorePath = null) {
     if (state !== null) {
         return state;
     }
     const { addon, candidate: addonPath } = loadAddon();
-    const cores = coreCandidates();
+    // An explicit path is exclusive: never fall back to a bundled core.
+    const cores = explicitCorePath ? [path.resolve(explicitCorePath)] : coreCandidates();
     const errors = [];
     for (const corePath of cores) {
         if (!fs.existsSync(corePath)) {
@@ -130,8 +125,8 @@ function load() {
     }
     const searched = cores.map((c) => '  ' + c).join('\n');
     throw new Error(
-        'libkylindriver was not found. Build it with ' +
-            "'python3 scripts/build.py build' or set KYLINDRIVER_LIBRARY.\nsearched:\n" +
+        'libkylindriver was not found in the app-owned bundle. Build it with ' +
+            "'python3 scripts/build.py build' or install the packaged app.\nsearched:\n" +
             searched,
     );
 }

@@ -32,13 +32,14 @@ from pathlib import Path
 from uuid import uuid4
 
 REPO = Path(__file__).resolve().parents[2]
-for extra in (REPO / "test" / "runners", REPO / "test" / "e2e"):
+for extra in (REPO / "scripts", REPO / "test" / "runners", REPO / "test" / "e2e"):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
 
 import case_list  # noqa: E402
 import env  # noqa: E402
 import e2e_abi  # noqa: E402
+import module_contract  # noqa: E402
 import report as report_mod  # noqa: E402
 from fixtures import (  # noqa: E402
     FakeProvider,
@@ -766,11 +767,10 @@ def case_xe_19(ctx: Ctx, meta: dict) -> tuple[str, str]:
 
 def case_xe_20(ctx: Ctx, meta: dict) -> tuple[str, str]:
     hidden = scratch("xe20") / "libkylindriver-not-there"
-    environment = dict(os.environ)
-    environment["KYLINDRIVER_LIBRARY"] = str(hidden)
+    environment = module_contract.clean_environment()
     script = Path(__file__).resolve()
     completed = subprocess.run(
-        [sys.executable, str(script), "--probe-missing-library"],
+        [sys.executable, str(script), "--probe-missing-library", "--probe-library", str(hidden)],
         env=environment,
         capture_output=True,
         text=True,
@@ -926,13 +926,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="KylinDriver E2E report runner")
     parser.add_argument("--language", default="python")
     parser.add_argument("--probe-missing-library", action="store_true")
+    parser.add_argument("--probe-library", default=None)
     args = parser.parse_args(argv)
 
     if args.probe_missing_library:
-        # XE-20's child process: prove the process refuses to run without the
-        # native library instead of falling back to a pure-language implementation.
+        # XE-20's child process: an exclusive explicit path fails closed with no
+        # fallback to the bundle or a pure-language implementation.
         try:
-            e2e_abi.load_library()
+            e2e_abi.load_library(args.probe_library)
         except e2e_abi.LibraryMissing as exc:
             print(f"KylinDriver native library is required: {exc}", file=sys.stderr)
             return 2

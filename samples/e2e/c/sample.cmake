@@ -48,5 +48,5 @@ if(EXISTS "${KD_SLICE}")
                 "${KD_SLICE}" "$<TARGET_FILE_DIR:${SAMPLE_NAME}>/")
 else()
     message(WARNING
-        "No packaged slice at ${KD_SLICE}; the sample will need KYLINDRIVER_LIBRARY.")
+        "No packaged slice at ${KD_SLICE}; the sample will fail closed until it is staged.")
 endif()

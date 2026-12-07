@@ -3,7 +3,7 @@
 // the SwiftUI screen.
 //
 //   sample-ios-test --self-test [--report <path>]
-//   sample-ios-test --probe-missing-library
+//   sample-ios-test --probe-missing-library --library <hidden path>
 //
 // Exit codes: 0 every case passed, 1 at least one case failed, 2 setup failure.
 
@@ -20,8 +20,12 @@ func argument(_ name: String) -> String? {
 }
 
 if arguments.contains("--probe-missing-library") {
+    guard let hiddenPath = argument("--library") else {
+        FileHandle.standardError.write(Data("--probe-missing-library requires --library <path>\n".utf8))
+        exit(2)
+    }
     do {
-        try probeMissingLibrary()
+        try probeMissingLibrary(libraryPath: hiddenPath)
         exit(0)
     } catch {
         FileHandle.standardError.write(Data(("\(error)\n").utf8))

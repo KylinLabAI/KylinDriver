@@ -12,8 +12,9 @@ languages.
 
 ## Build
 
-Nothing to compile: the binding loads `build/darwin-<arch>/<config>/lib/libkylindriver.dylib`.
-Set `KYLINDRIVER_LIBRARY` to use another slice.
+Nothing to compile: the binding loads `build/darwin-<arch>/<config>/lib/libkylindriver.dylib`
+from the app-owned bundle. Pass an explicit call-site library path to use another
+slice.
 
 ## Run
 

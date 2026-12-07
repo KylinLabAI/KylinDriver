@@ -2,9 +2,10 @@
 # Format, vet and test the Go wrapper.
 #
 # This is a cgo package, so it links its own copy of libkylindriver at build
-# time: the shared library must exist before `go test` starts, and the loader
-# must be able to find it at run time. The repo build entry produces both, and
-# the two exports below point the loader at it without touching a system path.
+# time. The shared library comes from the app-owned build bundle; the test
+# binary and its module are copied into one temp bundle before running, so no
+# module-location environment variable is needed.
+
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -19,7 +20,7 @@ uname_slug() {
     esac
     case "$(uname -s)" in
         Darwin) echo "darwin-$arch" ;;
-        MINGW*|MSYS*|CYGWIN*) echo "windows-x64" ;;
+        MINGW*|MSYS*|CYGWIN*) echo "windows-$arch" ;;
         *) echo "linux-$arch" ;;
     esac
 }
@@ -30,11 +31,14 @@ case "$slug" in
     darwin-*) libname=libkylindriver.dylib ;;
     *) libname=libkylindriver.so ;;
 esac
-lib=${KYLINDRIVER_LIBRARY:-"$repo/build/$slug/$config/lib/$libname"}
+lib="$repo/build/$slug/$config/lib/$libname"
 if [ ! -f "$repo/build/include/kylindriver.h" ] || [ ! -f "$lib" ]; then
     echo "building the core first (no header or no libkylindriver yet)" >&2
     python3 "$repo/scripts/build.py" --config "$config" build --lang rust
-    lib="$repo/build/$slug/$config/lib/$libname"
+fi
+if [ ! -f "$lib" ]; then
+    echo "native module $libname was not staged at $lib" >&2
+    exit 2
 fi
 
 # The integration tests connect a throwaway WebDAV provider. Without the memory
@@ -43,10 +47,11 @@ fi
 KYLINDRIVER_CRED_STORE=${KYLINDRIVER_CRED_STORE:-memory}
 
 libdir=$(dirname "$lib")
-DYLD_LIBRARY_PATH="$libdir${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 CGO_LDFLAGS="-L$libdir${CGO_LDFLAGS:+ $CGO_LDFLAGS}"
-export DYLD_LIBRARY_PATH LD_LIBRARY_PATH CGO_LDFLAGS KYLINDRIVER_CRED_STORE
+case "$(uname -s)" in
+    Darwin|Linux) CGO_LDFLAGS="$CGO_LDFLAGS -Wl,-rpath,$libdir" ;;
+esac
+export CGO_LDFLAGS KYLINDRIVER_CRED_STORE
 
 cd "$here"
 
@@ -57,4 +62,18 @@ if [ -n "$unformatted" ]; then
 fi
 
 go vet ./...
-exec go test -count=1 "$@" ./...
+
+bundle="${TMPDIR:-${TEMP:-/tmp}}/KylinDriver/go-test-$$"
+mkdir -p "$bundle"
+trap 'rm -rf "$bundle"' EXIT
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        go test -c -o "$bundle/kylindriver.test.exe" .
+        cp "$lib" "$bundle/"
+        "$bundle/kylindriver.test.exe" -test.v "$@"
+        ;;
+    *)
+        go test -c -o "$bundle/kylindriver.test" .
+        "$bundle/kylindriver.test" -test.v "$@"
+        ;;
+esac

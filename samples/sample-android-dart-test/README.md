@@ -38,8 +38,8 @@ cp ../../build/android-arm64/release/stage/core/lib/android/arm64/libkylindriver
 ```
 
 The Android loader resolves `DynamicLibrary.open('libkylindriver.so')` against
-`jniLibs/<abi>/`, so no `KYLINDRIVER_LIBRARY` is needed on device (the variable
-is ignored there when unset). Add the `INTERNET` permission to
+`jniLibs/<abi>/`, so no module-location environment variable is needed on device
+(the app-owned bundle is used directly). Add the `INTERNET` permission to
 `android/app/src/main/AndroidManifest.xml` — the Flutter template only adds it
 to the debug/profile manifests:
 

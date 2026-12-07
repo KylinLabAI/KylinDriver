@@ -52,14 +52,15 @@ the header is always regenerated from the Rust sources.
 
 Two libraries are resolved at run time:
 
-* the **shim** (`libkylindriver_jni`) — `KYLINDRIVER_JNI_LIBRARY` or
-  `-Dkylindriver.jni.library=`, then `build/jni/` and `build/native/` walking up
-  from the working directory, then `java.library.path`; when no file is found it
-  falls back to `System.loadLibrary("kylindriver_jni")`, and only then reports
+* the **shim** (`libkylindriver_jni`) — `build/jni/` and `build/native/` walking
+  up from the working directory, then `java.library.path`; when no file is found
+  it falls back to `System.loadLibrary("kylindriver_jni")`, and only then reports
   the paths it searched;
-* the **core** (`libkylindriver`) — `KYLINDRIVER_LIBRARY`, then
-  `target/{release,debug}`, then `build/<slug>/`, then the platform loader path,
+* the **core** (`libkylindriver`) — `target/{release,debug}`, then
+  `build/<slug>/{bin,lib}/`, then the package-provided native library path,
   exactly like the Python, Dart and Swift wrappers.
+
+No module-location environment variable is read.
 
 An Android host therefore packages both `.so` files in its `jniLibs` source set
 (`jni/` inside an `.aar`) and the `System.loadLibrary` fallback resolves them;

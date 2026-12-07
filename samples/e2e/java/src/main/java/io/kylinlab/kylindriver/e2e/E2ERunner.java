@@ -69,8 +69,13 @@ public final class E2ERunner {
 
     public static void main(String[] args) {
         if (contains(args, "--probe-missing-library")) {
+            String library = argument(args, "--library");
+            if (library == null || library.isBlank()) {
+                System.err.println("--library is required for --probe-missing-library");
+                System.exit(2);
+            }
             try {
-                KylinDriver.abi();
+                KylinDriver.load(library);
             } catch (KylinDriver.LoadFailure failure) {
                 System.err.println(failure.getMessage());
                 System.exit(2);
@@ -918,8 +923,7 @@ public final class E2ERunner {
             .toString();
         ProcessBuilder builder = new ProcessBuilder(javaBin, "-cp",
             System.getProperty("java.class.path"), E2ERunner.class.getName(),
-            "--probe-missing-library");
-        builder.environment().put("KYLINDRIVER_LIBRARY", hidden.toString());
+            "--probe-missing-library", "--library", hidden.toString());
         Process process = builder.start();
         String stderr;
         try {

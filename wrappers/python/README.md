@@ -21,12 +21,14 @@ and Kotlin bindings carry the ready-made widgets instead.
 
 ## Library discovery
 
-The loader checks, in order:
+The loader checks app-owned paths only, in order:
 
-1. `KYLINDRIVER_LIBRARY` (absolute path to the shared library)
+1. `<repo>/build/<os-arch>/<config>/{bin,lib}/` and its staged slice
 2. `<repo>/target/release/` and `<repo>/target/debug/`
-3. `<repo>/build/<os-arch>/<config>/lib/` (the packaged artifact tree)
-4. The `kylindriver/` package directory
+3. The `kylindriver/` package directory and its parent
+
+No module-location environment variable is read; a wrong explicit path passed
+by a caller fails closed.
 
 Build the core first:
 

@@ -37,7 +37,6 @@ process, and `report.py diff` excludes any case a report marks `skip`.
 
 | Variable | Meaning |
 | --- | --- |
-| `KYLINDRIVER_LIBRARY` | packaged slice path (authoritative; read by the wrapper) |
 | `KYLINDRIVER_E2E_STUB` | WebDAV base URL from `test/e2e/sample_stub.py --json` |
 | `KYLINDRIVER_E2E_CONTROL` | control-channel URL from the same stub |
 | `KYLINDRIVER_CASE_LIST` | corpus path, default `test/case_lists/core.json` |
@@ -61,7 +60,7 @@ python3 test/runners/report.py diff build/reports/report-darwin-arm64-swift.json
     build/reports/report-darwin-arm64-java.json
 ```
 
-If the wrapper cannot find the slice, point `KYLINDRIVER_LIBRARY` at
+If the wrapper cannot find the slice, pass an explicit call-site library path to
 `target/release/libkylindriver.dylib` (or `build/<os-arch>/<config>/lib/`).
 
 ## Case notes
@@ -81,8 +80,9 @@ observable surface because the Swift facade intentionally hides raw handles:
   exact-capacity read inside every `get()`, but it does not expose raw `kd_get`
   buffers, so the padded and short-buffer branches cannot be observed from
   Swift.
-- `XE-20` — runs on macOS by relaunching itself with a hidden
-  `KYLINDRIVER_LIBRARY` and requires exit 2 plus the path in the message. On iOS
+- `XE-20` — runs on macOS by relaunching itself with an explicit
+  `--library <path>` pointing at a missing library, and requires exit 2 plus the
+  path in the message. On iOS
   it records `skip`: the static XCFramework slice has no dylib path to hide and
   an app cannot spawn a child process.
 

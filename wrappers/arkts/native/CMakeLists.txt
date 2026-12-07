@@ -6,7 +6,7 @@
 #   -DCMAKE_TOOLCHAIN_FILE=<ohos-ndk>/build/cmake/ohos.toolchain.cmake
 #   -DOHOS_ARCH=arm64-v8a
 #   -DCMAKE_BUILD_TYPE=Release|Debug
-#   -DKYLINDRIVER_LIB_DIR=<build>/<platform>/<config>/pkg/arkts/libs/arm64-v8a
+#   -DKYLINDRIVER_BUNDLE_DIR=<build>/<platform>/<config>/pkg/arkts/libs/arm64-v8a
 #
 # The result is `libkylindriver_napi.so` in the CMake binary directory, which
 # build.py copies next to the core slice it already put in that lib dir.
@@ -74,19 +74,19 @@ target_link_libraries(kylindriver_napi PRIVATE ${ace_napi} ${huks_ndk})
 # The core slice. `libs/arm64-v8a/` is the layout the `.har` ships, so both
 # libraries end up side by side and the shim's DT_NEEDED entry resolves.
 #
-# build.py passes KYLINDRIVER_LIB_DIR explicitly, but at configure time that
+# build.py passes KYLINDRIVER_BUNDLE_DIR explicitly, but at configure time that
 # directory is still empty: the core is built into `<base>/lib/` first and copied
 # next to the shim afterwards. So the search also covers
-# `<KYLINDRIVER_LIB_DIR>/../../../../lib`, which is where build.py stages
+# `<KYLINDRIVER_BUNDLE_DIR>/../../../../lib`, which is where build.py stages
 # `libkylindriver.so`. The last entry keeps a hand build against a checked-out
 # tree working.
-set(KYLINDRIVER_LIB_DIR
+set(KYLINDRIVER_BUNDLE_DIR
     "${CMAKE_CURRENT_SOURCE_DIR}/../libs/arm64-v8a"
     CACHE PATH "Directory holding libkylindriver.so")
 
 set(_kylindriver_lib_candidates
-    "${KYLINDRIVER_LIB_DIR}"
-    "${KYLINDRIVER_LIB_DIR}/../../../../lib")
+    "${KYLINDRIVER_BUNDLE_DIR}"
+    "${KYLINDRIVER_BUNDLE_DIR}/../../../../lib")
 
 find_library(kylindriver_core
     NAMES kylindriver

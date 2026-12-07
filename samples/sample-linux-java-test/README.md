@@ -7,8 +7,9 @@ document, so `test/runners/report.py diff` can compare it with every other
 language.
 
 The sample class is only a `main` that forwards to `E2ERunner` from
-`samples/e2e/java`; the native library is resolved at runtime, never linked,
-which is what makes `XE-20` possible.
+`samples/e2e/java`; JNA resolves the native library at runtime from a
+code-source relative bundle path via `Native.load`, never linked, which is what
+makes `XE-20` possible.
 
 ## Build
 
@@ -26,7 +27,6 @@ Start the controllable fixture, then run the sample:
 python3 test/e2e/sample_stub.py --json   # prints {"dav_url", "control_url"}
 export KYLINDRIVER_E2E_STUB="<dav_url>"
 export KYLINDRIVER_E2E_CONTROL="<control_url>"
-export KYLINDRIVER_LIBRARY="build/linux-x64/release/stage/core/lib/linux/x64/libkylindriver.so"
 export KYLINDRIVER_CRED_STORE="memory"
 build/samples-java/sample-linux-java-test/install/sampleLinuxJavaTest/bin/sampleLinuxJavaTest \
   --self-test --report build/reports/report-linux-x64-java.json

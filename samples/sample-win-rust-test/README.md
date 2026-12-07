@@ -7,8 +7,9 @@ through the packaged C ABI and writes the frozen report document, so
 
 The sample crate itself is only a `main` that forwards to `main_entry` from
 `samples/e2e/rust`; the C ABI declarations come from `wrappers/rust`
-(`kylindriver-sys`). The slice is resolved at runtime, never linked, which is
-what makes `XE-20` possible.
+(`kylindriver-sys`). The slice is resolved at runtime from the app-owned bundle
+or an explicit call-site library path, never linked, which is what makes `XE-20`
+possible.
 
 ## Build
 
@@ -28,7 +29,6 @@ Start the controllable fixture, then run the sample:
 python test/e2e/sample_stub.py --json   # prints {"dav_url", "control_url"}
 $env:KYLINDRIVER_E2E_STUB = "<dav_url>"
 $env:KYLINDRIVER_E2E_CONTROL = "<control_url>"
-$env:KYLINDRIVER_LIBRARY = "build/windows-x64/release/lib/kylindriver.dll"
 $env:KYLINDRIVER_CASE_LIST = "test/case_lists/core.json"
 build/samples-rust/sample-win-rust-test/release/sampleWinRustTest.exe `
   --self-test --report build/reports/report-windows-x64-rust.json

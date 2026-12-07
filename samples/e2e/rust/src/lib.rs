@@ -7,8 +7,9 @@
 //! can compare languages (`XL-01`) and operating systems (`XL-02`).
 //!
 //! Only the standard library is used. The slice is resolved at runtime with
-//! `LoadLibraryA` / `dlopen` (`KYLINDRIVER_LIBRARY` first), which is what lets
-//! XE-20 hide the library and observe a typed exit instead of a loader abort.
+//! `LoadLibraryA` / `dlopen` from the app-owned bundle beside the executable;
+//! an exclusive explicit `--library` path lets XE-20 observe a typed exit
+//! instead of a loader abort.
 //!
 //! The WebDAV fixture is `test/e2e/sample_stub.py`; the sample reads
 //! `KYLINDRIVER_E2E_STUB` and `KYLINDRIVER_E2E_CONTROL` from the environment and
@@ -208,18 +209,17 @@ pub struct Api {
 }
 
 impl Api {
-    /// Resolve the slice. `KYLINDRIVER_LIBRARY` is authoritative; otherwise the
-    /// copy beside the executable and its `lib/` subdirectory are tried. The
+    /// Resolve the slice from an explicit call-site path or the app-owned
+    /// bundle beside the executable. An explicit path is exclusive. The
     /// returned error is the list of paths that were searched.
-    pub fn load() -> Result<Api, String> {
-        let (module, searched) = match std::env::var_os("KYLINDRIVER_LIBRARY") {
-            Some(value) if !value.is_empty() => {
-                let path = value.to_string_lossy().into_owned();
-                let module = loader::open(&path);
+    pub fn load(explicit_path: Option<&str>) -> Result<Api, String> {
+        let (module, searched) = match explicit_path {
+            Some(path) if !path.is_empty() => {
+                let module = loader::open(path);
                 if module.is_null() {
-                    return Err(path);
+                    return Err(path.to_owned());
                 }
-                (module, path)
+                (module, path.to_owned())
             }
             _ => {
                 let directory = exe_dir();
@@ -2609,7 +2609,8 @@ fn xe20(env: &mut Env) -> bool {
     };
     let output = Command::new(&exe)
         .arg("--probe-missing-library")
-        .env("KYLINDRIVER_LIBRARY", &hidden)
+        .arg("--library")
+        .arg(&hidden)
         .output();
     let output = match output {
         Ok(output) => output,
@@ -2795,18 +2796,22 @@ fn run_e2e(env: &mut Env) {
 /// The shared sample entry point. Returns the process exit code.
 pub fn main_entry(args: Vec<String>) -> i32 {
     let mut report_arg: Option<String> = None;
+    let mut library_arg: Option<String> = None;
     let mut probe_missing = false;
     for index in 1..args.len() {
         match args[index].as_str() {
             "--help" | "-h" => {
-                println!("usage: {} --self-test [--report <path>]", args[0]);
+                println!("usage: {} --self-test [--report <path>] [--library <path>]", args[0]);
                 println!(
                     "environment: KYLINDRIVER_E2E_STUB, KYLINDRIVER_E2E_CONTROL, \
-                     KYLINDRIVER_LIBRARY, KYLINDRIVER_CASE_LIST"
+                     KYLINDRIVER_CASE_LIST"
                 );
                 return 0;
             }
             "--probe-missing-library" => probe_missing = true,
+            "--library" if index + 1 < args.len() => {
+                library_arg = args.get(index + 1).cloned();
+            }
             "--report" if index + 1 < args.len() => {
                 index_to_report(&mut report_arg, &args, index);
             }
@@ -2814,7 +2819,7 @@ pub fn main_entry(args: Vec<String>) -> i32 {
         }
     }
 
-    let api = match Api::load() {
+    let api = match Api::load(library_arg.as_deref()) {
         Ok(api) => api,
         Err(searched) => {
             eprintln!("cannot load the KylinDriver slice; searched: {searched}");

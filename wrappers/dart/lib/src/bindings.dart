@@ -323,9 +323,8 @@ class KdBindings {
   final KdErrorMessageDart errorMessage;
   final KdVersionDart version;
 
-  /// Loads `libkylindriver` from `KYLINDRIVER_LIBRARY`, the mobile platform
-  /// loader, or a local build tree, mirroring the search order of the Python
-  /// reference wrapper.
+  /// Loads `libkylindriver` from an explicit call-site path or the app-owned
+  /// package/build bundle. No module-location environment variable is read.
   static KdBindings open({String? libraryPath}) {
     return KdBindings._(libraryPath != null
         ? ffi.DynamicLibrary.open(libraryPath)
@@ -333,10 +332,6 @@ class KdBindings {
   }
 
   static ffi.DynamicLibrary _openPlatformLibrary() {
-    final override = Platform.environment['KYLINDRIVER_LIBRARY'];
-    if (override != null && override.isNotEmpty) {
-      return ffi.DynamicLibrary.open(override);
-    }
     if (Platform.isIOS) {
       // iOS links the static XCFramework slice into the app binary, so the
       // entry points live in the process image — Apple forbids side-loading a
@@ -344,8 +339,8 @@ class KdBindings {
       return ffi.DynamicLibrary.process();
     }
     if (Platform.isAndroid) {
-      // `scripts/build.py` packages `libkylindriver.so` for `jniLibs/<abi>/`,
-      // which the loader resolves by bare name.
+      // The APK/AAR provides `libkylindriver.so` under `nativeLibraryDir`;
+      // the bare name is the platform's package-provided loader contract.
       return ffi.DynamicLibrary.open('libkylindriver.so');
     }
     return ffi.DynamicLibrary.open(_defaultLibraryPath());
@@ -353,12 +348,13 @@ class KdBindings {
 
   static String _defaultLibraryPath() {
     final name = _libraryName();
+    final searched = <String>[];
     // Both the app's CWD (repo root when running from there) and the package's
-    // own position inside the repo (tests run from wrappers/dart/) are probed,
-    // exactly as the Python wrapper resolves relative to its own file.
+    // own position inside the repo (tests run from wrappers/dart/) are probed.
     for (final root in <String>['.', '../..']) {
       for (final profile in <String>['release', 'debug']) {
         final target = File('$root/target/$profile/$name');
+        searched.add(target.absolute.path);
         if (target.existsSync()) return target.absolute.path;
       }
       // `build.py package` names its output after the platform slug
@@ -371,20 +367,24 @@ class KdBindings {
         dirs = buildRoot.listSync().whereType<Directory>().toList()
           ..sort((a, b) => a.path.compareTo(b.path));
       } on FileSystemException {
-        // Unreadable tree: fall through to the next root / system loader.
         continue;
       }
       for (final dir in dirs) {
         for (final profile in <String>['release', 'debug']) {
           final nested = File('${dir.path}/$profile/lib/$name');
+          searched.add(nested.absolute.path);
           if (nested.existsSync()) return nested.absolute.path;
         }
         final packaged = File('${dir.path}/$name');
+        searched.add(packaged.absolute.path);
         if (packaged.existsSync()) return packaged.absolute.path;
       }
     }
-    // Let the loader resolve a name found on the system search path.
-    return name;
+    throw StateError(
+      'native module kylindriver-core ($name) was not found in the app-owned '
+      'bundle. Build it with `python scripts/build.py build` or install the '
+      'packaged app. Searched:\n  ${searched.join('\n  ')}',
+    );
   }
 
   static String _libraryName() {
