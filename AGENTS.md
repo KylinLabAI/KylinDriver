@@ -103,6 +103,22 @@ Before implementing ANY feature, you MUST understand the design:
 - Cross-language results are byte-identical for the same input.
 - No unresolved placeholder text, stale paths, or undocumented ABI changes.
 
+## Test Automation Layout (MANDATORY)
+
+All committed test cases, fixtures, and test helpers MUST live under the
+top-level `test/` tree. Keep the peer suites `unit/`, `integration/`, `e2e/`,
+`performance/`, `fixtures/`, and `tools/` under `test/`, with `test/README.md`
+as the suite map and one runner entry per suite. A missing suite is valid only
+with a written reason in `test/README.md`. Do NOT create or keep a second
+top-level `tests/` tree beside `test/`, even when a language's native tooling
+discovers cases there — route discovery through the single build entry instead.
+Passing `check_test_layout.py` is not sufficient proof when a top-level `tests/`
+exists; the canonical tree and its suite map are the contract.
+
+Reference: `repo-skeleton-creator` Test Automation Layout;
+`KylinLab.OPC.Engineering/guidelines/test-folder-compliance.md`.
+
+
 ## Runtime & Temp Files (MANDATORY)
 
 All runtime-generated artifacts (debug logs, downloaded fixtures, test temp
