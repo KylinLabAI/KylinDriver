@@ -1,0 +1,177 @@
+# .woodpecker/release-hub.yaml
+#
+# KylinDriver SDK — OFFICIAL RELEASE (plain `vX.Y.Z`, never `-rcN`): the Linux HUB
+# workflow (gather + publish). Generated per skill app-ci-workflow-creator
+# (references/woodpecker-release.yaml), adapted from this repo's own ci-hub.yaml.
+# Sibling files (one workflow per file — see release-verify.yaml):
+#   release-verify.yaml   linux/amd64
+#   release-macos.yaml    darwin/amd64
+#   release-windows.yaml  windows/amd64
+#   release-hub.yaml      (this file)  linux/amd64   (depends_on: [ release-macos, release-windows ])
+#
+# ── Official release policy ────────────────────────────────────────────────────
+# TWO declared destinations, ONE publish endpoint (`scripts/build.py publish`):
+#   1. KylinArtifacts — the always-on central store (product `kylindriver`), which
+#      needs no `distribution` entry; its release asset is the shared manifest.
+#   2. The declared external `github-release` channel — SDK routing route C, i.e. the
+#      SAME staged bytes are attached to the EXTERNAL release repo
+#      `KylinLabAI/KylinDriver-SDK` (GitHub primary; never the source repo — SDK rule
+#      B.4b). `-rcN` never reaches it (ci-* track only, KylinArtifacts only).
+# `publish` derives the release type from the tag suffix (Engine §4.4) — the caller
+# NEVER passes `--release-type`.
+#
+# ── Backend notes (this fork: self-hosted agents, LOCAL backend) ────────────────
+# * image: the local backend EXECUTES `image` — it IS the step's shell (`bash` here).
+# * OS routing: the WORKFLOW-level `labels: { platform: linux/amd64 }` map ONLY.
+# * Ordering: the WORKFLOW-level `depends_on:` lists the other FILES' names.
+# * Secrets: `from_secret`, per step. The hub needs GH_CI_PUBLIC_TOKEN (kyart uploads
+#   the store's GitHub-mirror assets AND `gh` creates the SDK release) and
+#   GITEE_RELEASE_TOKEN (the store's Gitee primary is PRIVATE: the hub clones it and
+#   pushes the `<product>-v<version>` tag + manifest.json back). A top-level
+#   `secrets:` list is NOT part of the schema.
+# * MANUAL-TRIGGER SAFE (Rule 22 — no forge webhook): `when.event: [tag, manual]`.
+# * The hub NEVER compiles and holds NO compiler / build toolchain. It only gathers
+#   the builders' delivery staging, then runs the single publish endpoint. No assembly
+#   step: every `-<language>-any` binding is already staged by the macOS agent.
+# * KylinDriver consumes no Kylin SDK (it IS a producer).
+labels: { platform: linux/amd64 }
+depends_on: [ release-macos, release-windows ]
+when:
+  event: [ tag, manual ]
+  # Track gate (the inverse of the ci-* gate): an OFFICIAL vX.Y.Z run schedules ONLY
+  # the release-* files; an -rc run never even lists them.
+  evaluate: 'not ((RELEASE_TAG + CI_COMMIT_TAG) contains "-rc")'
+steps:
+  # ─── Linux HUB — gather the bridge, then publish (store + GitHub release) ─────
+  - name: publish-hub
+    image: bash
+    environment:
+      PRODUCT: kylindriver
+      SCRIPT: scripts/build.py
+      KYLINARTIFACTS_VERSION: master
+      KYLINARTIFACTS_DIR: /tmp/kylinartifacts
+      # The declared github-release channel's release repo (SDK route C). This is the CI
+      # override of `build.py`'s DEFAULT_GITHUB_RELEASE_REPO (same value); the assertion
+      # below checks the SAME repo the script published to, so an override here is what
+      # keeps the two in step — never a second, independent value.
+      GITHUB_APP_REPO: KylinLabAI/KylinDriver-SDK
+      # kyart's transport reads GITHUB_TOKEN for the store's GitHub-mirror release
+      # assets; `gh` reads GH_TOKEN for the SDK release. Same public token.
+      GH_CI_PUBLIC_TOKEN:
+        from_secret: GH_CI_PUBLIC_TOKEN
+      # The store's Gitee primary is PRIVATE: the hub must clone it and push the
+      # `<product>-v<version>` tag + manifest.json back.
+      GITEE_RELEASE_TOKEN:
+        from_secret: GITEE_RELEASE_TOKEN
+    commands:
+      - export TAG="${RELEASE_TAG:-${CI_COMMIT_TAG}}"
+      # Gitee git access via git's env-config: (1) empty http(s).proxy — this host's
+      # global socks5 proxy breaks git's GnuTLS handshake to gitee.com; and (2)
+      # url.<token>@gitee.com/.insteadOf — authenticates the plain https URLs the
+      # tooling builds. The local backend repoints HOME, so no user-level git config
+      # is read here.
+      - export GIT_CONFIG_COUNT=3
+      - export GIT_CONFIG_KEY_0="http.proxy"
+      - export GIT_CONFIG_VALUE_0=""
+      - export GIT_CONFIG_KEY_1="https.proxy"
+      - export GIT_CONFIG_VALUE_1=""
+      - export GIT_CONFIG_KEY_2="url.https://oauth2:$${GITEE_RELEASE_TOKEN}@gitee.com/.insteadOf"
+      - export GIT_CONFIG_VALUE_2="https://gitee.com/"
+      # release-* is OFFICIAL-only; an -rc pre-release is delivered by the ci-* track.
+      - |
+        case "$${RELEASE_TAG}$${CI_COMMIT_TAG}" in
+          *-rc*) echo "pre-release $${RELEASE_TAG}: release-hub skipped (use the ci-* track)."; exit 0;;
+        esac
+      - |
+        test -n "$TAG" || { echo "ERROR: neither RELEASE_TAG nor CI_COMMIT_TAG is set"; exit 1; }
+      # The hub's default clone does NOT fetch tags, and BOTH the release-note derivation
+      # (`read_release_notes` reads the ANNOTATED tag) and the fallback body below need the
+      # tag object locally. On a manual run (the documented trigger, Rule 22) the checkout is
+      # the branch, so without this the official release would ship a placeholder body.
+      # Best-effort: a missing tag must still fail loudly at the step that needs it.
+      - git fetch --depth 1 origin "refs/tags/$TAG" || echo "  (tag $${TAG} not on origin — the release body falls back to the default)"
+      # The hub runs ON the share host, so it reads the Samba share's SERVER path
+      # directly — NOT /srv/artifacts; smb.conf `path =` is /home/kylinlab/woodpecker/artifacts.
+      - set -e
+      # the SAME repo-scoped run key the builders used — the hub derives it from its own env
+      - BRIDGE="/home/kylinlab/woodpecker/artifacts/$CI_REPO_OWNER-$CI_REPO_NAME/$CI_PIPELINE_NUMBER"
+      # PROVENANCE FIRST: another repo (or a stale run) can leave a full, non-empty
+      # <os>/dist behind for THIS number — without this check the hub would copy a
+      # foreign repo's files and publish them.
+      - |
+        for d in macos windows; do
+          meta="$BRIDGE/_meta/$d.txt"
+          if [ ! -f "$meta" ]; then
+            echo "ERROR: missing $meta - the $d builder did not stamp this run"
+            exit 1
+          fi
+          # the Windows builder's `echo` writes CRLF: normalize before comparing
+          norm="$(tr -d '\r' < "$meta")"
+          for kv in "repo=$CI_REPO" "number=$CI_PIPELINE_NUMBER" "sha=$CI_COMMIT_SHA"; do
+            if ! printf '%s\n' "$norm" | grep -qxF "$kv"; then
+              echo "ERROR: $meta does not belong to this run (expected '$kv'):"
+              sed 's/^/    /' "$meta"
+              exit 1
+            fi
+          done
+        done
+      # fail loudly on a missing OR EMPTY builder dir.
+      - |
+        for d in macos windows; do
+          if [ ! -d "$BRIDGE/$d/dist" ]; then
+            echo "ERROR: missing $BRIDGE/$d/dist - the $d builder did not push to the bridge share"
+            exit 1
+          fi
+          if [ -z "$(ls -A "$BRIDGE/$d/dist")" ]; then
+            echo "ERROR: $BRIDGE/$d/dist is EMPTY - the $d builder pushed nothing"
+            exit 1
+          fi
+        done
+      - mkdir -p build/dist
+      - cp -r "$BRIDGE/macos/dist/." build/dist/
+      - cp -r "$BRIDGE/windows/dist/." build/dist/
+      - ls -l build/dist/
+      # KylinArtifacts tooling (kyart.py) — cloned outside the worktree. Idempotent:
+      # /tmp survives between workflows, so a stale checkout is removed first. The default
+      # branch is authoritative (B9 ruling: KYLINARTIFACTS_VERSION is accepted but IGNORED,
+      # never passed as --branch).
+      - rm -rf "$KYLINARTIFACTS_DIR"
+      - git clone --depth 1 https://gitee.com/KylinLab/KylinArtifacts.git "$KYLINARTIFACTS_DIR"
+      # Both channel endpoints authenticate with the same public token.
+      - export GITHUB_TOKEN="$GH_CI_PUBLIC_TOKEN"
+      - export GH_TOKEN="$GH_CI_PUBLIC_TOKEN"
+      # thin caller: the script owns publish + release-type (official for a plain
+      # `vX.Y.Z`) and creates/refreshes the SDK release itself. Do NOT pre-create the
+      # store mirror release here: kyart creates it anchored on the tag ref its
+      # ensure_owned_tag() waits for.
+      - python3 "$SCRIPT" publish --version "$TAG" --strict
+      # FAIL-CLOSED assertion for the github-release channel: the release must EXIST in
+      # the SDK repo after publish. build.py is the single owner of creation/upload, so
+      # this never re-uploads on a healthy run; the `create` branch only fires when the
+      # script could not create it (then the run must still deliver or fail loudly —
+      # a green hub that attached nothing is the defect this gate exists to catch).
+      # `gh release create`/`upload` are idempotent by overwrite; a delivered tag is
+      # never deleted or moved (Engine §14).
+      - |
+        set -e
+        REPO="$GITHUB_APP_REPO"
+        if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+          echo "build.py publish did not create the release in $REPO - creating it here (last resort)"
+          git tag -l --format='%(contents)' "$TAG" > /tmp/kylin-release-notes.md
+          shopt -s nullglob
+          assets=(build/dist/"$PRODUCT-$TAG"-*)
+          if [ $${#assets[@]} -eq 0 ]; then
+            echo "ERROR: no staged asset matches $PRODUCT-$TAG-* in build/dist"
+            exit 1
+          fi
+          gh release create "$TAG" --repo "$REPO" --title "KylinDriver $TAG" \
+            --notes-file /tmp/kylin-release-notes.md "$${assets[@]}"
+        fi
+        # FAIL-CLOSED: an existing release is not enough — it must be published and carry
+        # assets, or the channel silently delivered nothing behind a green job.
+        DRAFT="$$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq '.isDraft')"
+        COUNT="$$(gh release view "$TAG" --repo "$REPO" --json assets --jq '[.assets[].name]|length')"
+        echo "github release $REPO @ $TAG: draft=$DRAFT assets=$COUNT"
+        [ "$DRAFT" = "false" ] || { echo "ERROR: release $TAG is still a draft"; exit 1; }
+        [ "$COUNT" -gt 0 ] || { echo "ERROR: release $TAG carries no asset"; exit 1; }
+        echo "github release: https://github.com/$REPO/releases/tag/$TAG"

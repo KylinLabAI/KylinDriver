@@ -5,9 +5,22 @@
 # `no-tag-info` guard and by every job's `if:` — a pre-release dispatched here
 # is a no-op. `ci.yml` owns `vX.Y.Z-rcN` test packages.
 #
+# Channels (single source of truth: kylin_app/apps/KylinDriver/config.yaml →
+# `distribution.channels`, declared in
+# draft/KylinDriver/docs/production/deployment/release_channels.yaml):
+#   * KylinArtifacts — the always-on central store (no distribution entry needed).
+#   * github-release — the ONLY declared external channel. `project_form: sdk` plus a
+#     binary release channel is SDK routing route C, so the release lands in the
+#     EXTERNAL repo `KylinLabAI/KylinDriver-SDK` (GitHub primary), never on the source
+#     repo (SDK rule B.4b). Route it with vars.GITHUB_APP_REPO.
+# Both destinations are owned by ONE endpoint, `scripts/build.py publish`, which
+# derives the release type from the tag suffix and creates/refreshes the SDK release.
+# The `publish-release` job below is a FAIL-CLOSED assertion of that outcome (it never
+# re-uploads on a healthy run, and only creates when the script could not).
+#
 # Rule 0: every build/package/publish job calls `scripts/build.py` exactly once.
-# The YAML only orchestrates the matrix, the artifact plumbing and the release
-# host steps — it never inlines cargo / npm / swift / go / wasm-bindgen.
+# The YAML only orchestrates the matrix and the artifact plumbing — it never inlines
+# cargo / npm / swift / go / wasm-bindgen.
 
 name: release
 
@@ -184,7 +197,7 @@ jobs:
           retention-days: 1
 
   publish-kylinartifacts:
-    name: Publish to KylinArtifacts
+    name: Publish to KylinArtifacts + the SDK GitHub release
     if: startsWith(github.event.inputs.RELEASE_TAG, 'v') && !contains(github.event.inputs.RELEASE_TAG, '-rc')
     needs: [build-libs, package-wrappers]
     runs-on: ubuntu-22.04
@@ -192,6 +205,8 @@ jobs:
       GH_TOKEN: ${{ secrets.GH_CI_PUBLIC_TOKEN }}
       GITHUB_TOKEN: ${{ secrets.GH_CI_PUBLIC_TOKEN }}
       GITEE_RELEASE_TOKEN: ${{ secrets.GITEE_RELEASE_TOKEN }}
+      # The declared github-release channel's repo (SDK route C). `publish` reads it.
+      GITHUB_APP_REPO: ${{ vars.GITHUB_APP_REPO || 'KylinLabAI/KylinDriver-SDK' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -220,11 +235,15 @@ jobs:
           merge-multiple: true
           path: build/dist
 
-      - name: Publish to KylinArtifacts
+      # Thin caller: the script derives `--release-type` from the tag (official here)
+      # and owns BOTH endpoints — the KylinArtifacts store and the declared
+      # `github-release` channel (it creates/refreshes the release in
+      # $GITHUB_APP_REPO). Never pass `--release-type` or a repo here.
+      - name: Publish (store + declared github-release channel)
         run: python3 "$SCRIPT" publish --version "$RELEASE_TAG" --strict
 
   publish-release:
-    name: Create the GitHub release
+    name: Assert the SDK GitHub release
     if: startsWith(github.event.inputs.RELEASE_TAG, 'v') && !contains(github.event.inputs.RELEASE_TAG, '-rc')
     needs: [publish-kylinartifacts]
     runs-on: ubuntu-22.04
@@ -232,6 +251,9 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ secrets.GH_CI_PUBLIC_TOKEN }}
+      # SDK routing route C: the release lives in the EXTERNAL SDK repo, never in the
+      # source repo (SDK rule B.4b). Same variable as the publish job.
+      GITHUB_APP_REPO: ${{ vars.GITHUB_APP_REPO || 'KylinLabAI/KylinDriver-SDK' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -252,65 +274,45 @@ jobs:
           echo ---
           cat "$RUNNER_TEMP/release-notes.md"
 
-      # Idempotent by overwrite (`--clobber`), never by deleting a delivered tag.
-      - name: Create or refresh the GitHub release
+      # FAIL-CLOSED assertion, NOT a second publisher: `build.py publish` already
+      # created/refreshed the release in $GITHUB_APP_REPO, so the healthy path only
+      # verifies it exists (no re-upload of the full asset set). The `create` branch
+      # exists so a delivery failure cannot hide behind a green job. Idempotent by
+      # overwrite; a delivered tag is never deleted or moved (Engine §14).
+      - name: Assert the release exists in the SDK repo
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" build/dist/* --clobber
-            gh release edit "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_APP_REPO" >/dev/null 2>&1; then
+            echo "OK: $GITHUB_APP_REPO carries release $RELEASE_TAG (created by publish)"
+            gh release view "$RELEASE_TAG" --repo "$GITHUB_APP_REPO" \
+              --json tagName,isDraft,assets \
+              --jq '"assets=" + ([.assets[].name] | length | tostring) + " draft=" + (.isDraft|tostring)'
           else
-            gh release create "$RELEASE_TAG" build/dist/* \
+            echo "::warning::publish did not create the release — creating it now (last resort)"
+            shopt -s nullglob
+            assets=("build/dist/${PRODUCT}-${RELEASE_TAG}-"*)
+            if [ ${#assets[@]} -eq 0 ]; then
+              echo "::error::no staged asset matches ${PRODUCT}-${RELEASE_TAG}-* in build/dist"
+              exit 1
+            fi
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --repo "$GITHUB_APP_REPO" \
               --title "KylinDriver $RELEASE_TAG" \
               --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
+          # FAIL-CLOSED: an existing release is not enough — it must be published and carry
+          # assets, or the channel delivered nothing behind a green job.
+          draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_APP_REPO" --json isDraft --jq '.isDraft')
+          count=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_APP_REPO" --json assets --jq '[.assets[].name]|length')
+          echo "release $RELEASE_TAG: draft=$draft assets=$count"
+          [ "$draft" = "false" ] || { echo "::error::release is still a draft"; exit 1; }
+          [ "$count" -gt 0 ] || { echo "::error::release carries no asset"; exit 1; }
 
-  publish-registries:
-    name: Publish language packages (pub.dev + npm)
-    if: startsWith(github.event.inputs.RELEASE_TAG, 'v') && !contains(github.event.inputs.RELEASE_TAG, '-rc')
-    # The language-registry channels named by
-    # docs/engineering/module/language-bindings.md §4. One-time prerequisites live
-    # in the registries, not in this repo: the `kylindriver` name must exist on
-    # pub.dev under the KylinLab publisher, and the `@kylinlab` npm scope must be
-    # owned by the org. Per-channel credentials:
-    #   PUB_CREDENTIALS_JSON — the pub.dev credentials file
-    #                          ($HOME/.config/dart/pub-credentials.json) as JSON
-    #   NPM_TOKEN            — an npm automation token for the @kylinlab scope
-    # A channel whose secret is absent is SKIPPED, so an un-provisioned registry
-    # never fails an otherwise good release.
-    needs: [publish-kylinartifacts]
-    runs-on: ubuntu-22.04
-    env:
-      PUB_CREDENTIALS_JSON: ${{ secrets.PUB_CREDENTIALS_JSON }}
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.RELEASE_TAG }}
-
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.47.2'
-          channel: stable
-
-      - name: Publish the Dart/Flutter package to pub.dev
-        if: env.PUB_CREDENTIALS_JSON != ''
-        working-directory: wrappers/dart
-        run: |
-          mkdir -p "$HOME/.config/dart"
-          printf '%s' "$PUB_CREDENTIALS_JSON" > "$HOME/.config/dart/pub-credentials.json"
-          chmod 600 "$HOME/.config/dart/pub-credentials.json"
-          flutter pub get
-          flutter pub publish --force
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Publish the Node.js package to npm
-        if: env.NODE_AUTH_TOKEN != ''
-        working-directory: wrappers/node
-        run: npm publish --access public
+  # REMOVED with the `[github-release]` declaration: the old `publish-registries` job
+  # (Dart pub.dev + npm). Neither is in `distribution.channels`, so publishing there
+  # would contradict the declaration — the declaration is the single source of truth for
+  # release targets. Note the channel vocabulary has no `pub` token at all (the language
+  # registries it models are `pypi` / `npm`); to re-enable npm, declare `npm`, re-run
+  # app-config-initializer, and restore the job from git history.
 
   mirror-gitee:
     name: Mirror the tag to Gitee

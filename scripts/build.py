@@ -2193,6 +2193,72 @@ def read_release_notes(version, notes_file=""):
     return text, "annotated tag message of %s" % version
 
 
+# ── Declared external channel: github-release (route C ⇒ `<AppName>-SDK`) ────────────────
+# kylin_app/apps/KylinDriver/config.yaml declares `channels: [github-release]` (source of
+# truth: draft/KylinDriver/docs/production/deployment/release_channels.yaml). For
+# `project_form: sdk` that channel means SDK routing route **C**: the binary assets ship as
+# a release of the EXTERNAL release repo `<AppName>-SDK` (GitHub primary), never on the
+# source repo (SDK rule B.4b; Engine §11/§12, PackageConfig §7). KylinArtifacts stays the
+# always-on central store and carries the SAME staged bytes; a `-rcN` pre-release never
+# reaches the release repo (Channels §0), so this step is official-only.
+DEFAULT_GITHUB_RELEASE_REPO = "KylinLabAI/KylinDriver-SDK"
+
+
+def github_release_repo():
+    """Release repo of the declared github-release channel (environment-overridable)."""
+    return (os.environ.get("GITHUB_APP_REPO") or DEFAULT_GITHUB_RELEASE_REPO).strip()
+
+
+def publish_github_release(version, assets, notes="", notes_src=""):
+    """Create/refresh the GitHub Release carrying this version's staged assets.
+
+    The channel's own endpoint — `gh release create` on a first publish,
+    `gh release upload --clobber` + a body refresh when the release already exists.
+    Idempotent by OVERWRITE, never by deleting a delivered tag or release
+    (Engine §14): a delivered tag is immutable, so a re-run repairs assets/body
+    instead of moving anything. `gh` missing or failing is a hard failure —
+    a green publish that attached nothing is the defect this gate prevents.
+
+    The release tag is the plain `vX.Y.Z` the source repo carries: the SDK repo is
+    external and tag-less, its release is anchored on the same version string so a
+    consumer maps version -> release without a second mapping table (the KylinOCR SDK
+    precedent). Deviation from Publish contract §13's `<product>-v<version>` store tag
+    is recorded in `release_channels.yaml`.
+    """
+    repo = github_release_repo()
+    files = [str(Path(p)) for p in assets if Path(p).is_file()]
+    skipped = [str(Path(p)) for p in assets if not Path(p).is_file()]
+    if skipped:
+        log("  WARNING: %d declared asset(s) are not staged files and will NOT be attached: %s"
+            % (len(skipped), ", ".join(Path(s).name for s in skipped)))
+    if not files:
+        fail("github-release channel: no staged asset to attach for %s "
+             "(package must run before publish)" % version)
+    if DRY_RUN:
+        log("  [dry-run] would create/refresh the github release %s in %s with %d asset(s)"
+            % (version, repo, len(files)))
+        return
+    # The body is the annotated tag's note (read_release_notes), written to a file so the
+    # prose never travels on a command line or into the step log.
+    body = (notes or "").strip() or "Release %s — see the annotated tag for details." % version
+    notes_file = Path(_tempfile.gettempdir()) / "KylinDriver" / ("release-notes-%s.md" % version)
+    _mkdir(notes_file.parent)
+    notes_file.write_text(body, encoding="utf-8")
+    log("  github release body: %s (%d bytes) from %s"
+        % (notes_file.name, len(body.encode("utf-8")), notes_src or "the release-body default"))
+    if run(["gh", "release", "view", version, "--repo", repo], check=False) == 0:
+        log("  github release %s already exists in %s — refreshing assets + body (never moved)"
+            % (version, repo))
+        run(["gh", "release", "upload", version, "--repo", repo, "--clobber"] + files)
+        run(["gh", "release", "edit", version, "--repo", repo,
+             "--notes-file", str(notes_file)])
+    else:
+        run(["gh", "release", "create", version, "--repo", repo,
+             "--title", "KylinDriver %s" % version,
+             "--notes-file", str(notes_file)] + files)
+    log("  github release published: https://github.com/%s/releases/tag/%s" % (repo, version))
+
+
 def _assert_release_completeness(slots, strict):
     """U-4 release completeness gate (ScriptContract §2.5).
 
@@ -2375,6 +2441,17 @@ def cmd_publish(args):
                 "<%d-byte release note from %s>" % (notes_bytes, notes_src)
         run(cmd, display=shown)
         log("::endgroup::")
+    # Declared external channel (github-release, routing route C): the SAME staged bytes are
+    # also attached to the `<AppName>-SDK` release. Official-only — an `-rcN` stays in
+    # KylinArtifacts (Channels §0) — and it runs AFTER the store publish so a store failure
+    # aborts before anything becomes public.
+    if release_type != "official":
+        log("  github-release channel: %s is a pre-release — KylinArtifacts only (as declared)"
+            % version)
+    elif getattr(args, "no_github_release", False):
+        log("  github-release channel: SKIPPED by --no-github-release (local store-only publish)")
+    else:
+        publish_github_release(version, [asset for asset, _ in publishable], notes, notes_src)
     return 0
 
 
@@ -2679,6 +2756,14 @@ def main():
     p_publish.add_argument("--notes-file", default="", metavar="PATH",
                            help="file holding the release-note text for the store release "
                                 "body (default: the annotated tag message of <version>)")
+    # LOCAL-ONLY escape hatch. CI never passes it: the declared `github-release`
+    # channel is part of an official release there. It exists so a developer whose
+    # `gh` is not authenticated to the SDK repo can still refresh the store copy
+    # without a failed run AFTER KylinArtifacts already accepted the assets.
+    p_publish.add_argument("--no-github-release", action="store_true",
+                           help="store-only publish: skip the declared github-release "
+                                "channel (local use when `gh` is not authenticated; "
+                                "never used by CI)")
 
     p_dev = subparsers.add_parser("dev", help="build and launch for local manual testing (ScriptContract §2.6)")
     add_common(p_dev)

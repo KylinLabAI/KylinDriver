@@ -1,0 +1,136 @@
+# .woodpecker/release-macos.yaml
+#
+# KylinDriver SDK — OFFICIAL RELEASE (plain `vX.Y.Z`, never `-rcN`): macOS BUILDER.
+# Generated per skill app-ci-workflow-creator (references/woodpecker-release.yaml),
+# adapted from the fleet-proven KylinLogger set and from this repo's own ci-macos.yaml
+# (identical build commands on purpose: the two tracks must ship the SAME artifacts).
+# Sibling files (one workflow per file — see release-verify.yaml):
+#   release-verify.yaml   linux/amd64    (this file depends_on it)
+#   release-macos.yaml    (this file)    darwin/amd64   cores (x64+arm64) + every -any binding + mobile slices
+#   release-windows.yaml  windows/amd64   windows-x64 core + ohos-arm64 + linux-x64 (WSL2)
+#   release-hub.yaml      linux/amd64    (depends_on: [ release-macos, release-windows ])
+#
+# Official policy: KylinArtifacts (always-on central store) + the declared external
+# `github-release` channel — SDK routing route C, i.e. the assets are attached to the
+# EXTERNAL release repo `KylinLabAI/KylinDriver-SDK` (GitHub primary) by the hub.
+# The builders only build and push to the LAN bridge; publishing is the hub's job.
+#
+# ── Backend notes (this fork: self-hosted agents, LOCAL backend) ────────────────
+# * image: the local backend EXECUTES `image` — it IS the step's shell (`bash`).
+# * OS routing: the WORKFLOW-level `labels: { platform: darwin/amd64 }` map ONLY,
+#   holding the EXACT value the agent advertises (an amd64 agent binary on Apple
+#   Silicon reports darwin/amd64; darwin/arm64 would hang `pending` forever).
+# * Build-host topology (Engine §3.1 woodpecker-ci policy): this macOS agent is the
+#   only host carrying every toolchain, so it produces BOTH darwin cores, the
+#   ios/android slices AND every `-<language>-any` binding.
+# * MANUAL-TRIGGER SAFE (Rule 22 — no forge webhook): `when.event: [tag, manual]`;
+#   version from RELEASE_TAG (manual) / CI_COMMIT_TAG (tag). The official/-rc split
+#   is enforced TWICE: by the scheduling `when.evaluate` gate and by the in-script
+#   guard at the top of the step.
+# * Rule 0: every build/test/package step is ONE call to scripts/build.py.
+# * This workflow needs NO secret: it only builds and pushes to the guest Samba share.
+labels: { platform: darwin/amd64 }
+depends_on: [ release-verify ]
+when:
+  event: [ tag, manual ]
+  # Track gate (the inverse of the ci-* gate): an OFFICIAL vX.Y.Z run schedules ONLY
+  # the release-* files; an -rc run never even lists them.
+  evaluate: 'not ((RELEASE_TAG + CI_COMMIT_TAG) contains "-rc")'
+steps:
+  # ─── macOS agent: test + both darwin cores + every -any binding + mobile slices ──
+  - name: build-macos
+    image: bash
+    environment:
+      PRODUCT: kylindriver
+      SCRIPT: scripts/build.py
+      # ABSOLUTE NDK root: explicit, because the local backend repoints HOME
+      # for a step (woodpecker-info §3 — never a ~ lookup).
+      ANDROID_NDK_HOME: '/Users/kylin/Library/Android/sdk/ndk/28.2.13676358'
+    commands:
+      - export TAG="${RELEASE_TAG:-${CI_COMMIT_TAG}}"
+      # release-* is OFFICIAL-only; an -rc pre-release is delivered by the ci-* track.
+      # `$${...}` is escaped so the parse-time variable substitution cannot blank it.
+      - |
+        case "$${RELEASE_TAG}$${CI_COMMIT_TAG}" in
+          *-rc*) echo "pre-release $${RELEASE_TAG}: release-macos skipped (use the ci-* track)."; exit 0;;
+        esac
+      # js-lite compiles the core to wasm32-unknown-unknown — add the std target.
+      - rustup target add wasm32-unknown-unknown
+      # smoke + conformance for every language this agent hosts. `--lang` is EXPLICIT:
+      # the script defaults to `all`, and under `--strict` an absent toolchain is FATAL.
+      - python3 "$SCRIPT" test --lang rust,dart,swift,kotlin,java,cpp,node,js-lite,python,go --version "$TAG" --strict
+      # Apple cores ship the iCloud bridge (`core/native/icloud`): build.py links the
+      # Swift/CloudKit object only when this feature is on, and refuses it anywhere
+      # but an Apple host. Exported AFTER `test` on purpose.
+      - export KYLINDRIVER_CARGO_FEATURES=icloud-bridge
+      # darwin-arm64: the native core PLUS every `-any` binding (platform-independent;
+      # `package` copies each into the single delivery staging root build/dist/).
+      - python3 "$SCRIPT" build --platform darwin-arm64 --lang rust,dart,swift,kotlin,java,cpp,node,js-lite,python,go --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" package --platform darwin-arm64 --version "$TAG" --allow-cross --strict
+      # darwin-x64: the core only (`--lang rust` keeps this row from re-emitting the
+      # identical `-any` filenames).
+      - python3 "$SCRIPT" build --platform darwin-x64 --lang rust --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" package --platform darwin-x64 --version "$TAG" --allow-cross --strict
+      # ── Mobile slices the release matrix requires (Engine §3) ──────────────────
+      - python3 "$SCRIPT" build --platform ios-arm64 --lang rust --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" package --platform ios-arm64 --version "$TAG" --allow-cross --strict
+      # The bridge is an Apple-only feature; drop it so the android slice stays clean.
+      - unset KYLINDRIVER_CARGO_FEATURES
+      # android-arm64: NDK. build.py HARD-FAILS without cargo-ndk + ANDROID_NDK_HOME.
+      - cargo ndk --version >/dev/null 2>&1 || cargo install cargo-ndk
+      - rustup target add aarch64-linux-android
+      # cc-rs (rusqlite's bundled sqlite3.c) needs a C compiler for the android
+      # target: NDK r23+ dropped the bare wrapper, so point cc-rs at the API-level one.
+      - export NKBIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+      - export CC_aarch64_linux_android="$NKBIN/aarch64-linux-android21-clang"
+      - export AR_aarch64_linux_android="$NKBIN/llvm-ar"
+      - python3 "$SCRIPT" build --platform android-arm64 --lang rust --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" package --platform android-arm64 --version "$TAG" --allow-cross --strict
+      # ── Permanent mobile sample lanes (plan §5.2) ──────────────────────────
+      - export CARGO_TARGET_DIR=/tmp/kylindriver-samples
+      - |
+        case "$$(uname -m)" in
+          arm64) SIM_TRIPLE=aarch64-apple-ios-sim ;;
+          *)     SIM_TRIPLE=x86_64-apple-ios ;;
+        esac
+        rustup target add "$$SIM_TRIPLE"
+        cargo build --release --target "$$SIM_TRIPLE" --manifest-path samples/sample-ios-rust-test/Cargo.toml
+        echo "iOS simulator sample built for $$SIM_TRIPLE: build-only row (static iOS slice + simulator runtime root required for execution)"
+      - rustup target add aarch64-linux-android
+      - export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android24-clang"
+      - cargo build --release --target aarch64-linux-android --manifest-path samples/sample-android-rust-test/Cargo.toml
+      # /tmp survives between workflows, and a CMake cache pins the ABSOLUTE source
+      # dir of the previous run's workspace — start clean.
+      - rm -rf /tmp/kylindriver-android-cpp
+      - cmake -S samples/sample-android-cpp-test -B /tmp/kylindriver-android-cpp -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24
+      - cmake --build /tmp/kylindriver-android-cpp -j
+      - |
+        if [ -n "$${KD_ANDROID_SERIAL:-}" ]; then
+          adb -s "$${KD_ANDROID_SERIAL}" push "$CARGO_TARGET_DIR/aarch64-linux-android/release/sampleAndroidRustTest" /data/local/tmp/kd/
+          adb -s "$${KD_ANDROID_SERIAL}" push build/android-arm64/release/lib/libkylindriver.so /data/local/tmp/kd/
+          echo "android emulator present: run the sample lane from samples/sample-android-rust-test/README.md"
+        else
+          echo "android emulator not attached (KD_ANDROID_SERIAL unset): build-only row"
+        fi
+      - ls -l build/dist/
+      # push delivery staging to the zero-credential Samba bridge (guest mount).
+      # /tmp survives between workflows on the local backend, so drop a stale mount
+      # point first — otherwise mount_smbfs fails with "already mounted".
+      - umount /tmp/km-art 2>/dev/null || true
+      - mkdir -p /tmp/km-art && mount_smbfs //guest@192.168.3.158/artifacts /tmp/km-art
+      # repo-scoped run key: CI_PIPELINE_NUMBER is a PER-REPO counter.
+      - SHARE_KEY="$CI_REPO_OWNER-$CI_REPO_NAME/$CI_PIPELINE_NUMBER"
+      - DEST="/tmp/km-art/$SHARE_KEY/macos"
+      # wipe FIRST: this push replaces this run's macos/ level, never a merge.
+      - rm -rf "$DEST"
+      # macOS rsync 2.6.9 has no --mkpath — create the multi-level parents on the share.
+      - mkdir -p "$DEST/dist" "/tmp/km-art/$SHARE_KEY/_meta"
+      - rsync -a --prune-empty-dirs build/dist/ "$DEST/dist/"
+      # provenance stamp the hub verifies before it copies anything.
+      - |
+        { echo "repo=$CI_REPO";            echo "owner=$CI_REPO_OWNER"
+          echo "name=$CI_REPO_NAME";       echo "number=$CI_PIPELINE_NUMBER"
+          echo "sha=$CI_COMMIT_SHA";       echo "tag=$TAG"
+          echo "event=$CI_PIPELINE_EVENT"; echo "os=macos"
+        } > "/tmp/km-art/$SHARE_KEY/_meta/macos.txt"
+      - umount /tmp/km-art || true

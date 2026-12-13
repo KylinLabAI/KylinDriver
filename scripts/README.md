@@ -23,7 +23,7 @@ switches `--no-install` / `--no-package` / `--no-sdk`).
 | `test` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, case-list validation, Python wrapper tests, packaged-artifact E2E | No |
 | `clean [level]` | graded cleanup: `none` \| `default` (current `build/<p>/<c>`) \| `artifact` \| `obj` \| `cache` \| `all`; `--level 0..3` maps to `none`/`artifact`/`obj`/`all` | No |
 | `package` | produce the per-platform core slice and the thin wrapper packages, stage into `build/dist/` | No |
-| `publish` | build + package (when `build/dist/` is empty) and upload every staged asset to KylinArtifacts | Yes |
+| `publish` | build + package (when `build/dist/` is empty) and deliver every staged asset to KylinArtifacts **and** the declared `github-release` channel (`KylinLabAI/KylinDriver-SDK`, official versions only) | Yes |
 
 `clean` never deletes the dependency cache unless you ask for it: `artifact` drops
 `bin/lib/pkg/stage` of the current target plus `build/dist/`, `obj` drops `obj/gen`,
@@ -41,6 +41,7 @@ switches `--no-install` / `--no-package` / `--no-sdk`).
 | `--config` | `debug` \| `release` \| `relwithdebinfo` \| `minsizerel`, default `release`. A top-level option, so it goes **before** the subcommand: `scripts/build.py --config debug build` |
 | `publish --kylinartifacts-dir` | explicit path to the KylinArtifacts checkout (CI pins it instead of auto-provisioning) |
 | `publish --notes-file` | override the store release body (default: the annotated tag message) |
+| `publish --no-github-release` | store-only publish: skip the declared `github-release` channel. LOCAL use only (when `gh` is not authenticated to the SDK repo) — CI never passes it |
 | `build --e2e` / `test --e2e` | drive the strict external-consumer E2E subtree (published bytes only); an option of the existing subcommands, never a second entry point |
 | `--app` / `--negative-missing-lib` | with `--e2e`: select one canonical app, or run the C08 no-fallback case |
 
@@ -163,6 +164,32 @@ note. The store product is always `kylindriver`; edition/language/platform ride 
 the `--platform` slot. Tooling is resolved from `--kylinartifacts-dir`,
 `KYLINARTIFACTS_DIR`, `KYLIN_OPC_DIR/KylinArtifacts`, then auto-provisioned into
 the temp-folder cache.
+
+`publish` owns **both** declared destinations, in this order:
+
+1. **KylinArtifacts** — the always-on central store, for every version (see above).
+2. **`github-release`** — the only external channel in
+   `distribution.channels` (`kylin_app/apps/KylinDriver/config.yaml`, declared in
+   `draft/KylinDriver/docs/production/deployment/release_channels.yaml`).
+   `project_form: sdk` + a binary release channel is SDK routing **route C**, so the
+   assets are attached to the EXTERNAL release repo `KylinLabAI/KylinDriver-SDK`
+   (GitHub primary) — never to the source repo (SDK rule B.4b). Override the repo with
+   `GITHUB_RELEASE_REPO`; credentials come from `GH_TOKEN` / `GITHUB_TOKEN` (the `gh`
+   CLI must be on `PATH` — a missing `gh` fails loudly, it is never skipped).
+   `-rcN` pre-releases **never** reach the release repo (KylinArtifacts only); an
+   official `vX.Y.Z` creates the release the first time and thereafter refreshes it
+   in place (`--clobber` upload + body from the same annotated-tag note). No run
+   ever deletes or moves a delivered tag/release.
+
+Run the same command CI runs, with the same result, on a laptop:
+
+```bash
+gh auth status                                   # required for the official path
+python3 scripts/build.py publish --version v0.1.0 --strict
+# a laptop without gh auth to the SDK repo — store copy only, explicitly:
+python3 scripts/build.py publish --version v0.1.0 --strict --no-github-release
+```
+
 
 ## Header contract
 

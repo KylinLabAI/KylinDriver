@@ -1,0 +1,65 @@
+# .woodpecker/release-verify.yaml
+#
+# KylinDriver SDK — OFFICIAL RELEASE (plain `vX.Y.Z`, never `-rcN`): VERSION GATE.
+# Generated per skill app-ci-workflow-creator (references/woodpecker-release.yaml),
+# adapted from the fleet-proven KylinLogger set (same build.py contract) and from
+# this repo's own ci-* track, so the two tracks differ ONLY in the track gate.
+#
+# The official pipeline is FOUR files, because ONE `.woodpecker/<name>.yaml` file is
+# exactly ONE workflow (named after the file) and `labels:` is a workflow-level key —
+# so per-OS fan-out means one file per OS:
+#   release-verify.yaml   (this file)  linux/amd64    tag == version file, fail fast
+#   release-macos.yaml                 darwin/amd64   cores (x64+arm64) + every -any binding + mobile slices
+#   release-windows.yaml               windows/amd64  windows-x64 core + ohos-arm64 + linux-x64 (WSL2)
+#   release-hub.yaml                   linux/amd64    gathers the bridge + publishes (store + GitHub release)
+# Their order is enforced by the WORKFLOW-level `depends_on:` (file names).
+#
+# ── Backend notes (this fork: self-hosted agents, LOCAL backend) ────────────────
+# * image: the local backend EXECUTES `image` — it IS the step's shell. Use `bash`.
+# * OS routing: the WORKFLOW-level `labels: { platform: linux/amd64 }` map ONLY.
+# * MANUAL-TRIGGER SAFE (Rule 22 — no forge webhook): `when.event: [tag, manual]`;
+#   version from RELEASE_TAG (manual) / CI_COMMIT_TAG (tag). The official/-rc split
+#   is enforced TWICE: by the scheduling `when.evaluate` gate and by the in-script
+#   guard at the top of the step (the ci-* files carry the inverse of both).
+#   ⛔ `evaluate:` must stay plain expr-lang over the BARE variable NAMES — a
+#   dollar-brace sequence there is substituted BEFORE YAML parsing and leaves a
+#   token expr-lang cannot parse (`0 workflows`, pipeline fails having done nothing).
+# * This file needs NO secret and no toolchain beyond python3: it reads one version
+#   declaration and exits. It runs on the same low-performance box as the server
+#   (the Linux HUB), so nothing here compiles.
+labels: { platform: linux/amd64 }
+when:
+  event: [ tag, manual ]
+  # Track gate (the inverse of the ci-* gate): an OFFICIAL vX.Y.Z run schedules ONLY
+  # the release-* files; an -rc run never even lists them.
+  evaluate: 'not ((RELEASE_TAG + CI_COMMIT_TAG) contains "-rc")'
+steps:
+  - name: verify-version
+    image: bash
+    commands:
+      - export TAG="${RELEASE_TAG:-${CI_COMMIT_TAG}}"
+      # release-* is OFFICIAL-only; an -rc pre-release is delivered by the ci-* track.
+      # The in-script guard keeps that true even if the scheduling gate is ever removed.
+      - |
+        case "$${RELEASE_TAG}$${CI_COMMIT_TAG}" in
+          *-rc*) echo "pre-release $${RELEASE_TAG}: release-verify skipped (use the ci-* track)."; exit 0;;
+        esac
+      # Fail FAST, before either builder is dispatched: an official tag whose version
+      # disagrees with the repo's own declaration would publish artifacts that lie.
+      # The version lives under `[workspace.package]` — a first-`^version` grep would
+      # match a member crate instead.
+      - |
+        set -euo pipefail
+        test -n "$TAG" || { echo "ERROR: neither RELEASE_TAG nor CI_COMMIT_TAG is set"; exit 1; }
+        TAG_VERSION="$${TAG#v}"
+        REPO_VERSION="$$(python3 -c "
+        import re
+        text = open('Cargo.toml', encoding='utf-8').read().split('[workspace.package]', 1)[1]
+        print(re.search(r'^version\s*=\s*\"([^\"]+)\"', text, re.M).group(1))
+        ")"
+        echo "tag=$TAG (version $TAG_VERSION) | Cargo.toml [workspace.package] = $REPO_VERSION"
+        if [ "$TAG_VERSION" != "$REPO_VERSION" ]; then
+          echo "ERROR: tag $TAG_VERSION != Cargo.toml $REPO_VERSION - bump the version file first"
+          exit 1
+        fi
+        echo "OK: official tag matches the version declaration"

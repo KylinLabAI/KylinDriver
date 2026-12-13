@@ -73,3 +73,10 @@ local.properties
 /bin/
 *.exe
 *.test
+
+# Generated declaration mirror of kylin_app/apps/KylinDriver/config.yaml
+# (emit-mirror output). Machine-specific: it embeds the owner's absolute
+# local_folder + mirror.source path and a source_sha256 that drifts on every
+# app-config edit — a per-machine artifact, never tracked (the authoritative
+# declaration lives in kylin_app; the release workflows read that, not this).
+/config.yaml
