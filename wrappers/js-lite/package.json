@@ -1,6 +1,6 @@
 {
   "name": "kylindriver-js-lite",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Thin JavaScript (WASM) wrapper over the KylinDriver core, compiled to wasm32-unknown-unknown.",
   "main": "pkg/kylindriver_js_lite.js",

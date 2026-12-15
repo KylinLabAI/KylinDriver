@@ -366,7 +366,7 @@ class E2ECore(unittest.TestCase):
         self.assertEqual(payload["license"], "Apache-2.0")
         self.assertEqual(payload["name"], "kylindriver")
         self.assertTrue(payload["version"].startswith("0.1"))
-        self.assertEqual(payload["abi_version"], 0x0000_0100)
+        self.assertEqual(payload["abi_version"], 0x0000_0101)
         self.assertEqual(payload["header"], "kylindriver.h")
 
 

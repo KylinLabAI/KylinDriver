@@ -3,7 +3,7 @@ plugins {
 }
 
 group = 'io.kylinlab'
-version = '0.1.0'
+version = '0.1.1'
 
 // Keep `build/` at the repository root as the single artifact root.
 def repoRoot = rootProject.projectDir.toPath().parent.parent.toFile()

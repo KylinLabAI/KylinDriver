@@ -149,7 +149,7 @@ class E2EAbiSmoke(unittest.TestCase):
 
     def test_packaged_abi_roundtrip_and_version(self) -> None:
         # ABI version is packed and matches the package manifest.
-        self.assertEqual(self.lib.kd_version(), 0x0000_0100)
+        self.assertEqual(self.lib.kd_version(), 0x0000_0101)
         count = ctypes.c_uint32()
         self.assertEqual(self.lib.kd_provider_count(self.handle, ctypes.byref(count)), KD_OK)
         self.assertGreaterEqual(count.value, 1)

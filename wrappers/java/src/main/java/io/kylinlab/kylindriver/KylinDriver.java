@@ -28,7 +28,7 @@ public final class KylinDriver {
         System.setProperty("jna.encoding", "UTF-8");
     }
 
-    public static final int ABI_VERSION = 0x0000_0100;
+    public static final int ABI_VERSION = 0x0000_0101;
 
     public static final int KD_OK = 0;
     public static final int KD_E_INVALID_ARG = 1;

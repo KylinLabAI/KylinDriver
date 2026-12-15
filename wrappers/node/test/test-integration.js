@@ -60,7 +60,7 @@ function emitReport(cases, hashes, listOrder) {
         schema: REPORT_SCHEMA,
         platform: process.env.KYLINDRIVER_PLATFORM || '',
         language: 'node',
-        wrapper_version: process.env.KYLINDRIVER_WRAPPER_VERSION || '0.1.0',
+        wrapper_version: process.env.KYLINDRIVER_WRAPPER_VERSION || '0.1.1',
         core_version: process.env.KYLINDRIVER_CORE_VERSION || 'unknown',
         cases,
         hashes: digest,
@@ -261,8 +261,8 @@ test('the chooser rows, the core version, and Basic auth on the wire', { skip },
     const icloud = rows.find((row) => row.kind === 'icloud');
     assert.ok(icloud, 'the iCloud chooser row is missing');
     assert.equal(icloud.available, client.probe('icloud').available);
-    assert.equal(kd.coreVersion(), 0x00000100);
-    assert.equal(client.version, 0x00000100);
+    assert.equal(kd.coreVersion(), 0x00000101);
+    assert.equal(client.version, 0x00000101);
 
     provider.put('auth.txt', Buffer.from('x'));
     assert.ok(await support.waitFor(async () => (await STUB.handle.bytesOf('auth.txt')) !== null));

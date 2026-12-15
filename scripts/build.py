@@ -1319,7 +1319,7 @@ def _rust_package(base, platform_slug, config, version, allow_cross=False):
             # belongs to the asset/tag name only.
             "version": version[1:] if version.startswith("v") else version,
             "platform": platform_slug,
-            "abi_version": 0x0000_0100,
+            "abi_version": 0x0000_0101,
             "library": lib.name,
             "header": "kylindriver.h",
             "license": "Apache-2.0",

@@ -1,6 +1,6 @@
 {
   "name": "@kylinlab/kylindriver",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "HarmonyOS ArkTS wrapper for the KylinDriver local-first storage SDK: a typed facade over one C ABI.",
   "license": "Apache-2.0",
   "main": "Index.ets",

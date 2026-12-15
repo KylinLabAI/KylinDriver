@@ -44,7 +44,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const fn version_packed() -> u32 {
     let major = 0u32;
     let minor = 1u32;
-    let patch = 0u32;
+    let patch = 1u32;
     (major << 16) | (minor << 8) | patch
 }
 
@@ -54,8 +54,8 @@ mod tests {
 
     #[test]
     fn version_matches_manifest() {
-        assert_eq!(VERSION, "0.1.0");
-        assert_eq!(version_packed(), 0x0000_0100);
+        assert_eq!(VERSION, "0.1.1");
+        assert_eq!(version_packed(), 0x0000_0101);
     }
 
     #[test]

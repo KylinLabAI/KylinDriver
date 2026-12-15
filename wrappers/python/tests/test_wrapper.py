@@ -54,7 +54,7 @@ def emit_report(cases: list[dict], hashes: dict[str, str], list_order: list[str]
         "schema": REPORT_SCHEMA,
         "platform": os.environ.get("KYLINDRIVER_PLATFORM", ""),
         "language": "python",
-        "wrapper_version": os.environ.get("KYLINDRIVER_WRAPPER_VERSION", "0.1.0"),
+        "wrapper_version": os.environ.get("KYLINDRIVER_WRAPPER_VERSION", "0.1.1"),
         "core_version": os.environ.get("KYLINDRIVER_CORE_VERSION", "unknown"),
         "cases": cases,
         "hashes": dict(sorted(hashes.items())),
@@ -218,7 +218,7 @@ class WrapperTest(unittest.TestCase):
         rows = self.client.providers()
         self.assertEqual(len(rows), 5)
         self.assertIn("webdav", [row["kind"] for row in rows])
-        self.assertEqual(version(), 0x0000_0100)
+        self.assertEqual(version(), 0x0000_0101)
 
         self.provider.put("auth.txt", b"x")
         wait_for("authenticated upload", lambda: SERVER.bytes_of("auth.txt") == b"x")
