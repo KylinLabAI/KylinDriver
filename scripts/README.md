@@ -72,6 +72,32 @@ missing lock, app, toolchain or device — never a silent green cell. `--dry-run
 is a plan-only wiring check and is refused under `--strict`. See
 `test/e2e/consumer/README.md` for the 11-app matrix and the deferrals.
 
+## Non-interactive dependency bootstrap (TODO-027)
+
+The single entry point never leaves a GUI credential helper enabled for a
+dependency restore. `scripts/with_git_env.py` is the one process-scoped helper:
+it preserves existing `GIT_CONFIG_*` pairs, sets `GIT_TERMINAL_PROMPT=0`, and
+appends `credential.helper=""` at the next free index. `KYLIN_ALLOW_GUI_CRED=1`
+is the private-mirror opt-out; it only removes static empty helpers and keeps
+real config (including token-bearing `url.*.insteadOf` entries) unchanged. No
+global Git helper is installed by this repo.
+
+The E2E restore decision is lock-verified and local: declaration/lock structure,
+host proof, `.kyart-store.json` slot index, sha256, real slot bytes and vendor
+link provenance are all checked before any restore. A ready tree prints
+`==> deps already satisfy kylindriver kylinartifacts.lock; skip kyart install`
+and makes no KyArt or Git call. `--force-install` restores even when ready,
+`--skip-install` is a hard no-restore override, and passing both fails closed
+before app selection. Unproven restores use the scoped env above; KyArt output
+is captured, replayed only after redaction, and a failed restore writes a
+sanitized artifact under `$TMPDIR/KylinDriver/bootstrap-logs/`. Tokens are never
+placed in argv, repository files, logs or exception messages by these paths.
+CI routes KyArt/tooling Git steps through the same wrapper while retaining the
+existing token injection as an env-config rewrite.
+
+See the [non-interactive dependency bootstrap best practice](../../../../KylinLab.OPC/KylinLab.OPC.Engineering/best_practice/non-interactive-dependency-bootstrap-keychain-popups.md)
+for the shared contract.
+
 ## Language → asset token
 
 Thin wrapper assets carry the store token, never the raw `--lang` value

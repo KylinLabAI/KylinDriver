@@ -219,10 +219,16 @@ jobs:
       - name: Checkout the KylinArtifacts tooling (kyart CLI)
         run: |
           echo "KYLINARTIFACTS_DIR=${RUNNER_TEMP}/KylinArtifacts" >> "$GITHUB_ENV"
-          # The store mirror is private: authenticate the clone with the same
-          # token that will later push the release assets.
-          git clone --depth 1 --branch "${KYLINARTIFACTS_VERSION}" \
-            "https://x-access-token:${GH_TOKEN}@github.com/${KYLINARTIFACTS_REPO}.git" \
+          # The store mirror is private: keep the existing GH_TOKEN injection,
+          # but carry it through git env-config instead of the clone argv. The
+          # empty credential.helper injected by with_git_env.py is compatible
+          # with url.insteadOf token rewrite; no global helper is installed.
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="url.https://x-access-token:${GH_TOKEN}@github.com/${KYLINARTIFACTS_REPO}.git.insteadOf"
+          export GIT_CONFIG_VALUE_0="https://github.com/${KYLINARTIFACTS_REPO}.git"
+          python3 scripts/with_git_env.py git clone --depth 1 \
+            --branch "${KYLINARTIFACTS_VERSION}" \
+            "https://github.com/${KYLINARTIFACTS_REPO}.git" \
             "${RUNNER_TEMP}/KylinArtifacts"
         env:
           KYLINARTIFACTS_VERSION: ${{ vars.KYLINARTIFACTS_VERSION || 'master' }}
@@ -329,5 +335,11 @@ jobs:
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_RELEASE_TOKEN }}
         run: |
-          git push "https://oauth2:${GITEE_TOKEN}@gitee.com/KylinLab/KylinDriver.git" \
-            "refs/tags/${RELEASE_TAG}"
+          # Keep the token in env-config rather than argv. The empty
+          # credential.helper injected by with_git_env.py is compatible with
+          # url.insteadOf token rewrite; no global helper is installed.
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="url.https://oauth2:${GITEE_TOKEN}@gitee.com/.insteadOf"
+          export GIT_CONFIG_VALUE_0="https://gitee.com/"
+          python3 scripts/with_git_env.py git push \
+            "https://gitee.com/KylinLab/KylinDriver.git" "refs/tags/${RELEASE_TAG}"

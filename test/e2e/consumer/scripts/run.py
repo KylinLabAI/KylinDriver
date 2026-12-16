@@ -29,9 +29,23 @@ HERE = Path(__file__).resolve().parent
 CONSUMER = HERE.parent
 from canonical import ContractError, canonical_json  # noqa: E402  (same subtree)
 
+REPO_ROOT = Path(__file__).resolve().parents[4]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+from with_git_env import (  # noqa: E402 — TODO-027 scoped non-interactive bootstrap
+    ContractError as BootstrapError,
+    GUI_CRED_OPT_OUT,
+    dependency_action,
+    host_native,
+    non_interactive_git_env,
+    redact_process_output,
+)
+
 DECLARATION = CONSUMER / "kylinartifacts.json"
 EVIDENCE = CONSUMER / "published-assets.json"
 KYART_LOCK = CONSUMER / "kylinartifacts.lock"
+LOCK_LABEL = "kylindriver kylinartifacts.lock"
 MATRIX = CONSUMER / "apps" / "matrix.json"
 CASES = CONSUMER / "cases" / "v1.json"
 GOLDEN = CONSUMER / "golden" / "v1.json"
@@ -40,12 +54,16 @@ DEV_LINK_ENVS = ("KYLINDRIVER_LIBRARY", "KYLINARTIFACTS_DEV_LINK")
 SERVICE = "kylindriver-consumer-e2e"
 
 
+def _safe_field(value):
+    return redact_process_output(value, limit=1000000) if isinstance(value, str) else value
+
+
 def log_event(level, message, **fields):
     """Structured JSON trace line (org unified-logging-contract §3)."""
     print(json.dumps({
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "level": level, "service": SERVICE, "message": message,
-        "fields": {key: value for key, value in fields.items()
+        "fields": {key: _safe_field(value) for key, value in fields.items()
                    if key.lower() not in ("token", "secret", "password")},
     }, ensure_ascii=False, sort_keys=True), flush=True)
 
@@ -68,6 +86,10 @@ def parse_args(argv=None):
     parser.add_argument("--out-dir", default="",
                         help="report directory (default: system temp folder)")
     parser.add_argument("--kyart", default="", help="path to the KylinArtifacts CLI script")
+    parser.add_argument("--force-install", action="store_true",
+                        help="restore published bytes even when the committed lock is proven ready")
+    parser.add_argument("--skip-install", action="store_true",
+                        help="hard no-restore override; skips the readiness gate entirely")
     return parser.parse_args(argv)
 
 
@@ -139,6 +161,55 @@ def validate_kyart_lock(path, pinned):
     return entry
 
 
+def readiness_kwargs():
+    """Inputs for the lock/store/vendor proof; no KyArt or Git process is used."""
+    return {
+        "manifest_path": DECLARATION,
+        "lock_path": KYART_LOCK,
+        "host": host_native(),
+        "repo_root": CONSUMER,
+    }
+
+
+def _failure_log_path():
+    return Path(tempfile.gettempdir()) / "KylinDriver" / "bootstrap-logs" / "kyart-install.log"
+
+
+def _annotate_failure(path, decision, reason, detail, returncode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    allow_gui = os.environ.get(GUI_CRED_OPT_OUT) == "1"
+    credential = ("gui_cred_helper=opt-out (%s=1; only static empty helpers removed)"
+                  % GUI_CRED_OPT_OUT if allow_gui else
+                  "gui_cred_helper=disabled (empty credential.helper)")
+    path.write_text(
+        "[decision] action=%s reason=%s\n[credential] %s\n[command] kyart install --frozen\n"
+        "[diagnostic] %s\n[outcome] exit=%s\n"
+        % (decision, reason, credential, detail or "no diagnostic", returncode),
+        encoding="utf-8")
+
+
+def restore_published_bytes(command, reason):
+    """Restore from the committed lock with a scoped, non-interactive Git layer."""
+    allow_gui = os.environ.get(GUI_CRED_OPT_OUT) == "1"
+    credential = ("gui_cred_helper=opt-out (%s=1; only static empty helpers removed)"
+                  % GUI_CRED_OPT_OUT if allow_gui else
+                  "gui_cred_helper=disabled (empty credential.helper)")
+    print("==> restoring from %s with kyart install --frozen (%s)" % (LOCK_LABEL, reason))
+    print("==> %s; GIT_TERMINAL_PROMPT=0" % credential)
+    proc = subprocess.run(command, cwd=str(CONSUMER), check=False,
+                          env=non_interactive_git_env(),
+                          capture_output=True, text=True, errors="replace")
+    safe_output = redact_process_output(proc.stdout or "", limit=1000000)
+    detail = redact_process_output(proc.stderr or "", limit=1000000)
+    if proc.returncode != 0:
+        _annotate_failure(_failure_log_path(), "install", reason,
+                          detail or safe_output, proc.returncode)
+    if safe_output:
+        sys.stdout.write(safe_output)
+        sys.stdout.flush()
+    return proc.returncode, detail
+
+
 def select_apps(matrix, args):
     apps = matrix.get("apps", [])
     # `platform=any` apps (the WASM cell) run on a macOS headless-browser host;
@@ -182,9 +253,14 @@ def out_directory(raw):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.force_install and args.skip_install:
+        print("environment error: --force-install and --skip-install are mutually "
+              "exclusive", file=sys.stderr)
+        return 2
     log_event("INFO", "e2e_entry", app=args.app or "all",
               platform=args.platform or "all", strict=args.strict,
-              dry_run=args.dry_run, build_only=args.build_only)
+              dry_run=args.dry_run, build_only=args.build_only,
+              force_install=args.force_install, skip_install=args.skip_install)
     try:
         declaration = load_json(DECLARATION)
         evidence = load_json(EVIDENCE)
@@ -210,6 +286,24 @@ def main(argv=None):
     out_dir = out_directory(args.out_dir)
     print("consumer E2E: pin=%s assets=%d cases=%d apps=%d out=%s"
           % (pinned, len(assets), len(case_ids), len(selected), out_dir))
+    try:
+        action, reason = dependency_action(
+            args.force_install, args.skip_install, **readiness_kwargs())
+    except (ContractError, BootstrapError) as exc:
+        log_event("ERROR", "bootstrap_flags_invalid", error=str(exc))
+        print("environment error: %s" % exc, file=sys.stderr)
+        return 2
+    if action == "skip":
+        if args.skip_install:
+            print("==> --skip-install: kyart install skipped by explicit override "
+                  "(no readiness gate)")
+        else:
+            print("==> deps already satisfy %s; skip kyart install (%s)"
+                  % (LOCK_LABEL, reason))
+    else:
+        print("==> restoring from %s with kyart install --frozen (%s)"
+              % (LOCK_LABEL, reason))
+    log_event("INFO", "bootstrap_decision", action=action, reason=reason)
     if args.dry_run:
         if args.strict:
             log_event("ERROR", "strict_rejects_dry_run")
@@ -233,27 +327,33 @@ def main(argv=None):
         print("environment error: %s" % exc, file=sys.stderr)
         return 2
 
-    kyart = resolve_kyart(args.kyart)
-    if kyart is None:
-        log_event("ERROR", "kyart_cli_missing")
-        print("environment error: KylinArtifacts CLI not found; pass --kyart or set "
-              "KYLINARTIFACTS_DIR", file=sys.stderr)
-        return 2
-    restore_cmd = [sys.executable, str(kyart), "install", "--frozen"]
-    if args.strict:
-        # kyart --strict refuses a lock that does not already prove this host's
-        # platform, instead of pulling/rewriting it behind our back.
-        restore_cmd.append("--strict")
-    log_event("INFO", "external_call_start", target="kyart",
-              operation=" ".join(restore_cmd[2:]))
-    started = time.monotonic()
-    install = subprocess.run(restore_cmd, cwd=str(CONSUMER))
-    log_event("INFO", "external_call_end", target="kyart",
-              duration_ms=int((time.monotonic() - started) * 1000),
-              status=install.returncode)
-    if install.returncode != 0:
-        print("environment error: kyart install --frozen failed", file=sys.stderr)
-        return 2
+    if action == "install":
+        kyart = resolve_kyart(args.kyart)
+        if kyart is None:
+            log_event("ERROR", "kyart_cli_missing")
+            print("environment error: KylinArtifacts CLI not found; pass --kyart or set "
+                  "KYLINARTIFACTS_DIR", file=sys.stderr)
+            return 2
+        restore_cmd = [sys.executable, str(kyart), "install", "--frozen"]
+        if args.strict:
+            # kyart --strict refuses a lock that does not already prove this host's
+            # platform, instead of pulling/rewriting it behind our back.
+            restore_cmd.append("--strict")
+        log_event("INFO", "external_call_start", target="kyart",
+                  operation=" ".join(restore_cmd[2:]))
+        started = time.monotonic()
+        install_code, _detail = restore_published_bytes(restore_cmd, reason)
+        log_event("INFO", "external_call_end", target="kyart",
+                  duration_ms=int((time.monotonic() - started) * 1000),
+                  status=install_code)
+        if install_code != 0:
+            print("environment error: kyart install --frozen failed (exit %d); "
+                  "sanitized failure artifact: %s"
+                  % (install_code, _failure_log_path()), file=sys.stderr)
+            return 2
+    else:
+        log_event("INFO", "external_call_skipped", target="kyart",
+                  reason=reason, action=action)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     results, reports = [], []

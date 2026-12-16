@@ -62,13 +62,26 @@ restores the published bytes with `kyart install --frozen`, runs the selected
 apps, then calls `scripts/compare.py` for the byte-identical conformance gate.
 `build --e2e` validates and restores too, then builds without running.
 
+The restore is gated by local lock proof, not by directory existence. Before
+selecting an app, `run.py` checks declaration/lock structure, host proof,
+`.kyart-store.json` slot index, sha256, real slot bytes and vendor link
+provenance. A proven tree prints
+`==> deps already satisfy kylindriver kylinartifacts.lock; skip kyart install`
+and performs no KyArt or Git invocation. An unproven tree restores with a
+process-scoped empty `credential.helper` plus `GIT_TERMINAL_PROMPT=0`;
+`KYLIN_ALLOW_GUI_CRED=1` removes only that static empty helper for private
+mirrors. `--force-install` overrides readiness, `--skip-install` is a hard
+no-restore override, and both together fail closed (exit `2`). A failed restore
+writes a redacted diagnostic under `$TMPDIR/KylinDriver/bootstrap-logs/`;
+tokens are never logged or placed in argv.
+
 `--dry-run` is a **plan-only** wiring check: it prints the selected cells and
-returns `0`, but never restores bytes, runs an app or emits a conformance
-result. With `--strict` even that is refused (exit `2`), so CI cannot accept a
-plan as evidence; the single build entry executes this check for real rather
-than short-circuiting it under its own dry-run. The helpers can also be called
-directly for offline unit checks — a direct `compare.py` call is **not** release
-evidence, only `test --e2e` is:
+the readiness decision, returns `0`, but never restores bytes, runs an app or
+emits a conformance result. With `--strict` even that is refused (exit `2`), so
+CI cannot accept a plan as evidence; the single build entry executes this check
+for real rather than short-circuiting it under its own dry-run. The helpers can
+also be called directly for offline unit checks — a direct `compare.py` call is
+**not** release evidence, only `test --e2e` is:
 
 ```bash
 python test/e2e/consumer/scripts/run.py --dry-run
@@ -118,9 +131,10 @@ unimplemented app is exit `2`, never a silent green cell.
 - The headless-browser WASM cell (L5) needs a browser runner; the macOS Node and
   WASM branches must both be covered before release even if they ship as one
   `ts-any` asset.
-- Nightly real-device runs, failure-artifact collection (result JSON, logs,
+- Nightly real-device runs, full failure-artifact collection (result JSON,
   crash dumps, screenshots) and the four cadence stages belong to the CI wiring
-  follow-up.
+  follow-up; only the sanitized KyArt bootstrap diagnostic is written to the
+  system temp folder today.
 - The legacy in-repo harness in `test/e2e/` is intentionally left in place so
   its existing tests keep running; migrating it into `integration/` is a
   separate change.

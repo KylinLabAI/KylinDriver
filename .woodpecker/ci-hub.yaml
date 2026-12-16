@@ -38,6 +38,9 @@ steps:
       SCRIPT: scripts/build.py
       KYLINARTIFACTS_VERSION: master
       KYLINARTIFACTS_DIR: /tmp/kylinartifacts
+      # The private mirror is authenticated through env-config token rewriting;
+      # the empty credential.helper injected by with_git_env.py is compatible,
+      # and no global helper is installed.
       # kyart's transport reads GITHUB_TOKEN for the store's GitHub-mirror release assets
       GH_CI_PUBLIC_TOKEN:
         from_secret: GH_CI_PUBLIC_TOKEN
@@ -111,7 +114,7 @@ steps:
       # KylinArtifacts tooling (kyart.py) — cloned outside the worktree. Idempotent:
       # /tmp survives between workflows, so a stale checkout is removed first.
       - rm -rf "$KYLINARTIFACTS_DIR"
-      - git clone --depth 1 --branch "$KYLINARTIFACTS_VERSION" https://gitee.com/KylinLab/KylinArtifacts.git "$KYLINARTIFACTS_DIR"
+      - python3 scripts/with_git_env.py git clone --depth 1 --branch "$KYLINARTIFACTS_VERSION" https://gitee.com/KylinLab/KylinArtifacts.git "$KYLINARTIFACTS_DIR"
       # kyart publish needs a GitHub token for the store's mirror-release assets
       - export GITHUB_TOKEN="$GH_CI_PUBLIC_TOKEN"
       # thin caller: the script owns publish + release-type (derived from -rcN);
