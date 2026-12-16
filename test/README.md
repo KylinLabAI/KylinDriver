@@ -6,13 +6,17 @@ engineers call `scripts/build.py` (or, for the two offline contract suites,
 
 | Suite | Covers | Runner entry | Needs |
 |-------|--------|--------------|-------|
-| `unit/` | Offline deterministic contract checks: case spec, goldens, canonical payload, app matrix, CLI options, asset-size guard, manifest round-trip | `python -m unittest discover -s test/unit -v` | Python 3.11+ |
+| `unit/` | Offline deterministic contract checks: case spec, goldens, canonical payload, app matrix, CLI options, asset-size guard, manifest round-trip, scoped non-interactive Git env, redaction, lock-verified readiness and force/skip decisions | `python -m unittest discover -s test/unit -v` | Python 3.11+ |
 | `integration/` | Consumer contract: no local core/wrapper/header/build-tree references, committed declaration + published-asset evidence, fail-closed kyart lock gate, producer to consumer manifest round-trip | `python -m unittest discover -s test/integration -v` | Python 3.11+ |
 | `core/` | Shared corpus through the raw C ABI against the packaged artifact | `python scripts/build.py test --lang rust --strict` | Rust, packaged `build/<p>/<c>/lib/` |
 | `wrappers/` | Binding coverage registry and binding/ABI parity | `python scripts/build.py test --lang all --strict` | per-language toolchains |
 | `e2e/` | QA end-to-end suite against the packaged artifact (legacy in-repo harness) | `python scripts/build.py test --lang rust --strict` | Rust, packaged artifact, in-memory credential store |
 | `e2e/consumer/` | Strict external-consumer E2E: published bytes only, 11-app N+M matrix, C01–C09, byte-identical conformance | `python scripts/build.py test --e2e --strict` | published `kylindriver` asset, `kyart install --frozen`, one runner cell |
 | `case_lists/`, `fixtures/`, `runners/`, `tools/` | Shared corpus, fixtures, language runners and canonical helpers — helpers, not suites | used by the suites above | — |
+
+`test/unit/test_non_interactive_git_env.py` is wired into `scripts/build.py test`
+as the hermetic gate for the non-interactive bootstrap contract; it never needs
+network, GUI credentials or a repository outside this worktree.
 
 ## Deliberate omissions
 

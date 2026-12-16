@@ -50,6 +50,9 @@ steps:
       SCRIPT: scripts/build.py
       KYLINARTIFACTS_VERSION: master
       KYLINARTIFACTS_DIR: /tmp/kylinartifacts
+      # The private mirror is authenticated through env-config token rewriting;
+      # the empty credential.helper injected by with_git_env.py is compatible,
+      # and no global helper is installed.
       # The declared github-release channel's release repo (SDK route C). This is the CI
       # override of `build.py`'s DEFAULT_GITHUB_RELEASE_REPO (same value); the assertion
       # below checks the SAME repo the script published to, so an override here is what
@@ -89,7 +92,7 @@ steps:
       # tag object locally. On a manual run (the documented trigger, Rule 22) the checkout is
       # the branch, so without this the official release would ship a placeholder body.
       # Best-effort: a missing tag must still fail loudly at the step that needs it.
-      - git fetch --depth 1 origin "refs/tags/$TAG" || echo "  (tag $${TAG} not on origin — the release body falls back to the default)"
+      - python3 scripts/with_git_env.py git fetch --depth 1 origin "refs/tags/$TAG" || echo "  (tag $${TAG} not on origin — the release body falls back to the default)"
       # The hub runs ON the share host, so it reads the Samba share's SERVER path
       # directly — NOT /srv/artifacts; smb.conf `path =` is /home/kylinlab/woodpecker/artifacts.
       - set -e
@@ -136,7 +139,7 @@ steps:
       # branch is authoritative (B9 ruling: KYLINARTIFACTS_VERSION is accepted but IGNORED,
       # never passed as --branch).
       - rm -rf "$KYLINARTIFACTS_DIR"
-      - git clone --depth 1 https://gitee.com/KylinLab/KylinArtifacts.git "$KYLINARTIFACTS_DIR"
+      - python3 scripts/with_git_env.py git clone --depth 1 https://gitee.com/KylinLab/KylinArtifacts.git "$KYLINARTIFACTS_DIR"
       # Both channel endpoints authenticate with the same public token.
       - export GITHUB_TOKEN="$GH_CI_PUBLIC_TOKEN"
       - export GH_TOKEN="$GH_CI_PUBLIC_TOKEN"
