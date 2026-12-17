@@ -1,7 +1,6 @@
 {
   "schema_version": "1.0.0",
   "product": "kylindriver",
-  "version": "v0.1.0-rc1",
   "environment_policy": {
     "forbidden_module_locators": [
       "KYLINDRIVER_LIBRARY",
@@ -15,7 +14,6 @@
   "modules": [
     {
       "id": "kylindriver-core",
-      "version_pin": "v0.1.0-rc1",
       "kind": "published-native-module",
       "platform_slices": [
         "windows-x64",

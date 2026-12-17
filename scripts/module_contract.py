@@ -27,7 +27,6 @@ FORBIDDEN_LOCATORS = (
 
 REQUIRED_FIELDS = (
     "id",
-    "version_pin",
     "platform_slices",
     "binding",
     "native_file",
@@ -82,6 +81,31 @@ def get_module(module_id: str = CORE_MODULE_ID, path: Path | str | None = None) 
     raise ContractError("module contract has no module %r" % module_id)
 
 
+def declared_version(product: str | None = None) -> str:
+    """Return a dependency's pinned version from ``kylinartifacts.json``.
+
+    The manifest is the single source of dependency facts; this contract only
+    describes how the app consumes the module and never carries a second copy
+    of its version. An absent or malformed declaration resolves to "".
+    """
+    if product is None:
+        product = load_contract().get("product", "")
+    path = REPO_ROOT / "kylinartifacts.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    declared = data.get("dependencies") if isinstance(data, dict) else None
+    if not isinstance(declared, list):
+        return ""
+    for dep in declared:
+        if isinstance(dep, dict) and dep.get("product") == product:
+            version = dep.get("version")
+            if isinstance(version, str) and version.strip():
+                return version.strip()
+    return ""
+
+
 def host_platform_slug() -> str:
     system = platform_mod.system().lower()
     arch = "arm64" if platform_mod.machine().lower() in ("arm64", "aarch64") else "x64"
@@ -134,7 +158,7 @@ def bundle_candidates(root: Path | str | None = None,
         base / "lib" / slug / name,
         base / "native" / name,
     ]
-    version = load_contract().get("version", "")
+    version = declared_version()
     if version:
         paths.append(base / version / "lib" / slug / name)
     return paths

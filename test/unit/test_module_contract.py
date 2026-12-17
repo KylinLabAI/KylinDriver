@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
@@ -52,6 +54,35 @@ class ModuleContractTests(unittest.TestCase):
         for entry in data["modules"]:
             for field in module_contract.REQUIRED_FIELDS:
                 self.assertTrue(entry.get(field), "%s missing %s" % (entry.get("id"), field))
+        # Dependency facts live only in kylinartifacts.json / kylinartifacts.lock.
+        self.assertNotIn("version", data)
+        declared_versions = {
+            str(dep.get("version", "")).strip()
+            for dep in json.loads((REPO / "kylinartifacts.json").read_text(encoding="utf-8"))
+            .get("dependencies", [])
+            if isinstance(dep, dict)
+        }
+        for entry in data["modules"]:
+            for field in ("version_pin", "version", "artifact_version"):
+                self.assertNotIn(str(entry.get(field, "")).strip(), declared_versions,
+                                 "%s duplicates a declared version via %s"
+                                 % (entry.get("id"), field))
+        version = module_contract.declared_version()
+        self.assertIn(version, declared_versions)
+        self.assertTrue(any(version in candidate.parts for candidate in
+                            module_contract.bundle_candidates(
+                                root=REPO, platform_slug="windows-x64")))
+
+    def test_declared_version_comes_from_manifest_not_a_contract_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "kylinartifacts.json").write_text(
+                json.dumps({"dependencies": [
+                    {"product": "kylindriver", "version": "v9.9.9"}]}),
+                encoding="utf-8")
+            with mock.patch.object(module_contract, "REPO_ROOT", root):
+                self.assertEqual(module_contract.declared_version("kylindriver"), "v9.9.9")
+        self.assertNotIn("version", module_contract.load_contract())
 
     def test_native_file_covers_every_contract_slice(self) -> None:
         module = module_contract.get_module()
