@@ -11,7 +11,7 @@
 //! `oauth_complete()`, which posts to the token endpoint through the synchronous
 //! host HTTP object supplied to `withStorageAndOAuth()`. Without a transport every
 //! connector still resolves to the typed-unavailable seam
-//! (`KD_E_PROVIDER_UNAVAILABLE`). See `docs/js-lite-wasm-port.md`.
+//! (`KD_E_PROVIDER_UNAVAILABLE`). See `docs/engineering/js-lite-wasm-port.md`.
 //!
 //! Structured returns are native JS objects (parsed from JSON on the seam); the
 //! `§4.1` chooser and `§4.6` status-card copy lives in `ui/` and is byte-identical

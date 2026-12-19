@@ -30,7 +30,7 @@ remote reads, merged listings, and sync flushes reach the host's store for real.
 Without a transport every kind resolves to an `UnavailableConnector`, so a server
 read or sync flush returns the typed error `KD_E_PROVIDER_UNAVAILABLE` (code 4)
 instead of pretending to work. See
-[`docs/js-lite-wasm-port.md`](../../docs/js-lite-wasm-port.md).
+[`docs/engineering/js-lite-wasm-port.md`](../../docs/engineering/js-lite-wasm-port.md).
 
 **Cloud sign-in (Google Drive / OneDrive / HUAWEI Drive).** `KdClient.oauth_start(kind)`
 returns the PKCE authorize URL to open, and `oauth_complete(redirectUrl)` exchanges

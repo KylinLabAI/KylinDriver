@@ -22,4 +22,4 @@ to `wasm32-unknown-unknown` with in-memory metadata and blob backends (SQLite an
 in memory — put/get/list, queue, LWW, and the privacy lock; remote provider I/O
 returns typed-unavailable until a host-`fetch` connector is registered (step 2), so
 no line here claims live cloud sync from the browser. See
-[`docs/js-lite-wasm-port.md`](../docs/js-lite-wasm-port.md).
+[`docs/engineering/js-lite-wasm-port.md`](../docs/engineering/js-lite-wasm-port.md).
