@@ -145,5 +145,19 @@ class ModuleContractTests(unittest.TestCase):
         self.assertEqual(violations, [], "\n".join(violations))
 
 
+class PublishedDependencyContractTests(unittest.TestCase):
+    def test_declared_dependencies_exclude_self_product(self):
+        """The root manifest's self-entry is this producer's version declaration,
+        not a runtime requirement; published `<product>.json` must never carry it."""
+        import build
+
+        self.assertIn(
+            {"product": "kylindriver", "version": build.module_contract.declared_version()},
+            json.loads((REPO / "kylinartifacts.json").read_text(encoding="utf-8"))["dependencies"],
+        )
+        deps = build.declared_dependencies()
+        self.assertNotIn(build.PRODUCT, [d["product"] for d in deps])
+
+
 if __name__ == "__main__":
     unittest.main()

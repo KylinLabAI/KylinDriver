@@ -1906,11 +1906,13 @@ def package_target_name(item_name, version, platform_slug):
 def declared_dependencies():
     """This repo's own runtime requirements, in the shape a published package carries.
 
-    Read from `kylinartifacts.json` -- the same declaration that drives local
-    consumption -- and reduced to the REQUIREMENT form {product, version}. Consumer
-    placement keys (platform / link / link_mode) are the consumer's decision and must
-    NEVER travel inside the package (PackageConfig §6.6). An absent or malformed file
-    contributes nothing.
+    Read from `kylinartifacts.json` -- which also carries this producer's OWN version
+    for the module contract -- and reduced to the REQUIREMENT form {product, version}.
+    A self-entry is the producer's version declaration, never a runtime requirement:
+    baking it into `<product>.json` would make every published package declare a
+    self-dependency. Consumer placement keys (platform / link / link_mode) are the
+    consumer's decision and must NEVER travel inside the package (PackageConfig §6.6).
+    An absent or malformed file contributes nothing.
     """
     path = REPO_ROOT / "kylinartifacts.json"
     if not path.is_file():
@@ -1929,7 +1931,10 @@ def declared_dependencies():
         name = dep.get("product")
         if not isinstance(name, str) or not name.strip():
             continue
-        entry = {"product": name.strip()}
+        name = name.strip()
+        if name == PRODUCT:
+            continue  # own version declaration, not a runtime dependency
+        entry = {"product": name}
         # A malformed / blank version is treated as "unpinned" rather than dropping
         # the whole dependency: silently losing a runtime requirement from the
         # published package would be worse than resolving the latest published one.
