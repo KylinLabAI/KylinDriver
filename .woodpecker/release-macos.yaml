@@ -66,7 +66,21 @@ steps:
       # darwin-arm64: the native core PLUS every `-any` binding (platform-independent;
       # `package` copies each into the single delivery staging root build/dist/).
       - python3 "$SCRIPT" build --platform darwin-arm64 --lang rust,dart,swift,kotlin,java,cpp,node,js-lite,python,go --version "$TAG" --allow-cross --strict
-      - python3 "$SCRIPT" package --platform darwin-arm64 --version "$TAG" --allow-cross --strict
+      # One explicit `package --lang <l>` row per binding: the shape gate
+      # evaluates binding coverage per track group, and a bare
+      # `package --platform` row names no language. Same output set the one
+      # compound row staged; the rust row re-stages the core slice (its package
+      # phase rebuilds incrementally, so this is cheap after `build` above).
+      - python3 "$SCRIPT" package --lang rust --platform darwin-arm64 --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" package --lang dart --platform darwin-arm64 --version "$TAG" --strict
+      - python3 "$SCRIPT" package --lang swift --platform darwin-arm64 --version "$TAG" --strict
+      - python3 "$SCRIPT" package --lang kotlin --platform darwin-arm64 --version "$TAG" --strict
+      - python3 "$SCRIPT" package --lang java --platform darwin-arm64 --version "$TAG" --strict
+      - python3 "$SCRIPT" package --lang cpp --platform darwin-arm64 --version "$TAG" --strict
+      - python3 "$SCRIPT" package --lang node --platform darwin-arm64 --version "$TAG" --strict
+      - python3 "$SCRIPT" package --lang js-lite --platform darwin-arm64 --version "$TAG" --strict
+      - python3 "$SCRIPT" package --lang python --platform darwin-arm64 --version "$TAG" --strict
+      - python3 "$SCRIPT" package --lang go --platform darwin-arm64 --version "$TAG" --strict
       # darwin-x64: the core only (`--lang rust` keeps this row from re-emitting the
       # identical `-any` filenames).
       - python3 "$SCRIPT" build --platform darwin-x64 --lang rust --version "$TAG" --allow-cross --strict
@@ -74,6 +88,15 @@ steps:
       # ── Mobile slices the release matrix requires (Engine §3) ──────────────────
       - python3 "$SCRIPT" build --platform ios-arm64 --lang rust --version "$TAG" --allow-cross --strict
       - python3 "$SCRIPT" package --platform ios-arm64 --version "$TAG" --allow-cross --strict
+      # ── CI slices (Shape contract §4 / Engine §3.1): real build outputs,
+      # packaged into build/dist/slices/ (`publish` never reads that directory),
+      # never publish assets. ios-sim-* MUST build while the icloud-bridge
+      # feature is still exported (the XCFramework assembly mixes the device
+      # slice with these simulator static archives), hence BEFORE the unset.
+      - python3 "$SCRIPT" build --platform ios-sim-arm64 --lang rust --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" package --platform ios-sim-arm64 --slices --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" build --platform ios-sim-x64 --lang rust --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" package --platform ios-sim-x64 --slices --version "$TAG" --allow-cross --strict
       # The bridge is an Apple-only feature; drop it so the android slice stays clean.
       - unset KYLINDRIVER_CARGO_FEATURES
       # android-arm64: NDK. build.py HARD-FAILS without cargo-ndk + ANDROID_NDK_HOME.
@@ -86,6 +109,16 @@ steps:
       - export AR_aarch64_linux_android="$NKBIN/llvm-ar"
       - python3 "$SCRIPT" build --platform android-arm64 --lang rust --version "$TAG" --allow-cross --strict
       - python3 "$SCRIPT" package --platform android-arm64 --version "$TAG" --allow-cross --strict
+      # android-x64 is the x86_64 Android EMULATOR slice (Engine §3.2): the
+      # emulator system-image ABI follows the host CPU, so it is a real CI
+      # build + `package --slices` row here on the same NDK wiring, and never
+      # a publish-time asset.
+      - rustup target add x86_64-linux-android
+      - export CC_x86_64_linux_android="$NKBIN/x86_64-linux-android21-clang"
+      - export AR_x86_64_linux_android="$NKBIN/llvm-ar"
+      - export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$NKBIN/x86_64-linux-android24-clang"
+      - python3 "$SCRIPT" build --platform android-x64 --lang rust --version "$TAG" --allow-cross --strict
+      - python3 "$SCRIPT" package --platform android-x64 --slices --version "$TAG" --allow-cross --strict
       # ── Permanent mobile sample lanes (plan §5.2) ──────────────────────────
       - export CARGO_TARGET_DIR=/tmp/kylindriver-samples
       - |

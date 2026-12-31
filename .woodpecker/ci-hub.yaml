@@ -30,6 +30,18 @@ when:
   # Plain expr-lang over the pipeline variables; never a raw dollar-brace sequence here.
   evaluate: '(RELEASE_TAG + CI_COMMIT_TAG) contains "-rc"'
 steps:
+  # ─── Repo shape gate (fail-closed, Shape contract §4): the committed
+  # ci/repo-shape.json must match live discovery and both tracks must carry
+  # every binding + CI-slice row. Static audit run from the cloned KylinAgents
+  # release skills; cheap, so it rides the hub workflow after the builders.
+  - name: shape-gate
+    image: bash
+    commands:
+      - rm -rf /tmp/kylinagents
+      - git clone --depth 1 https://gitee.com/KylinLab/KylinAgents.git /tmp/kylinagents
+      - SKILLS=/tmp/kylinagents/agents/qa-release-manager/skills
+      - python3 "$SKILLS/app-ci-workflow-creator/scripts/audit_shape_coverage.py" --shape ci/repo-shape.json --generated-dir .woodpecker --build-py scripts/build.py --repo . --require-ci-slices
+
   # ─── Linux HUB — gather the bridge + publish to KylinArtifacts (internal QA only) ──
   - name: publish-hub
     image: bash

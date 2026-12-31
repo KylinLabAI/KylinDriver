@@ -158,12 +158,24 @@ PLATFORM_SLUGS = (
     "windows-x64", "windows-arm64",
     "linux-x64", "linux-arm64",
     "ios-arm64", "ios-sim-x64", "ios-sim-arm64",
-    "android-arm64",
+    "android-arm64", "android-x64",
     "ohos-arm64", "wasm32",
 )
 
-# Engine §3 "build-time vs publish-time": these slugs are used only for directories and the matrix, never in asset names
-BUILD_STAGE_ONLY = ("wasm32", "ios-sim-x64", "ios-sim-arm64")
+# Shape contract §4 — three target classes, NOT a two-way split. BUILD_TIME_ONLY:
+# directory/matrix only, no package of its own (wasm -> *-any). CI_SLICE_SLUGS:
+# real build outputs, packaged into the isolated build/dist/slices/ namespace by
+# `package --slices`, consumed by simulator/emulator verification, never a publish
+# asset (Engine §3.1 / §3.2). BUILD_STAGE_ONLY is kept as the union for the call
+# sites that must reject these slugs from the PUBLISH asset name.
+BUILD_TIME_ONLY = ("wasm32",)
+# Engine §3.1 environment-policy CI-slice set. `android-x64` is the x86_64
+# Android emulator slice: the emulator system-image ABI follows the HOST CPU, so
+# the device `arm64-v8a` library cannot load there; it is folded into the single
+# published android-arm64 slice at aggregation and is never a publish-time asset.
+CI_SLICE_SLUGS = ("ios-sim-arm64", "ios-sim-x64", "android-x64")
+BUILD_STAGE_ONLY = BUILD_TIME_ONLY + CI_SLICE_SLUGS
+SLICES_ROOT = DIST_ROOT / "slices"
 
 # Apple XCFramework slices: (build slug, LibraryIdentifier, SupportedPlatform,
 # SupportedPlatformVariant, SupportedArchitectures). Assembly is plain directory
@@ -178,19 +190,19 @@ XCFRAMEWORK_SLICES = (
 # Engine §3: host → target matrix (the SOLE authoritative matrix — "if any document
 # disagrees with the set of buildable targets given here, this table wins"). Keep the
 # three rows byte-faithful to the table:
-#   macOS   darwin-arm64 / darwin-x64 / ios-arm64 / ios-sim-* / android-arm64 / linux-* / ohos-arm64 / wasm32
-#   Windows windows-x64 / windows-arm64 / android-arm64 / linux-* / ohos-arm64 / wasm32  (linux-* via WSL2)
-#   Linux   linux-x64 / linux-arm64 / android-arm64 / ohos-arm64 / wasm32
+#   macOS   darwin-arm64 / darwin-x64 / ios-arm64 / ios-sim-* / android-arm64 / android-x64 / linux-* / ohos-arm64 / wasm32
+#   Windows windows-x64 / windows-arm64 / android-arm64 / android-x64 / linux-* / ohos-arm64 / wasm32  (linux-* via WSL2)
+#   Linux   linux-x64 / linux-arm64 / android-arm64 / android-x64 / ohos-arm64 / wasm32
 HOST_MATRIX = {
     "darwin": (
         "darwin-arm64", "darwin-x64", "ios-arm64", "ios-sim-arm64", "ios-sim-x64",
-        "android-arm64", "linux-arm64", "linux-x64", "ohos-arm64",
+        "android-arm64", "android-x64", "linux-arm64", "linux-x64", "ohos-arm64",
         "wasm32",
     ),
-    "windows": ("windows-x64", "windows-arm64", "android-arm64", "linux-arm64",
-                "linux-x64", "ohos-arm64", "wasm32"),
+    "windows": ("windows-x64", "windows-arm64", "android-arm64", "android-x64",
+                "linux-arm64", "linux-x64", "ohos-arm64", "wasm32"),
     "linux": (
-        "linux-x64", "linux-arm64", "android-arm64", "ohos-arm64",
+        "linux-x64", "linux-arm64", "android-arm64", "android-x64", "ohos-arm64",
         "wasm32",
     ),
 }
@@ -214,6 +226,7 @@ RUST_TRIPLES = {
     "ios-sim-x64": "x86_64-apple-ios",
     "ios-sim-arm64": "aarch64-apple-ios-sim",
     "android-arm64": "aarch64-linux-android",
+    "android-x64": "x86_64-linux-android",
     "ohos-arm64": "aarch64-unknown-linux-ohos",
 }
 
@@ -232,9 +245,30 @@ ASSET_NAME_RE = re.compile(
     r"^(?P<product>[a-z0-9]+(?:-[a-z0-9]+)*)"
     r"-(?P<version>v\d+(?:\.\d+)*(?:-rc\d+)?)"
     r"(?:-(?P<language>[a-z][a-z0-9]*))?"
-    r"-(?P<platform>any|(?:darwin|windows|linux|ios|android|ohos)-(?:x64|arm64)"
+    r"-(?P<platform>any"
+    r"|(?:darwin|windows|linux|ohos)-(?:x64|arm64)"
+    r"|(?:ios|android)-arm64"
     r"(?:-xcframework)?)"
     r"(?P<ext>\.(?:tar\.)?[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)$"
+)
+
+# Shape contract §4 / Engine §3.2: the Android emulator slice's JNI layout — the
+# ONE published android-arm64 artifact folds in BOTH ABIs (the device arm64-v8a
+# core and the x86_64 emulator library the android-x64 CI slice produced). The
+# keys are build-time slugs; `x86_64` is a JNI directory name, never a publish
+# <platform>.
+ANDROID_ABI_DIRS = {"android-arm64": "arm64-v8a", "android-x64": "x86_64"}
+AAR_ABI_DIRS = ("arm64-v8a", "x86_64")
+
+# CI slice names get their OWN regex (PackageConfig §8.1). It deliberately
+# excludes device slugs such as `android-arm64`: a publish-time target must never
+# masquerade as an emulator slice. The publish-time ASSET_NAME_RE above stays a
+# SEPARATE regex that excludes every slice-only slug (Engine §3.2).
+SLICE_ASSET_NAME_RE = re.compile(
+    r"^[a-z0-9]+(?:-[a-z0-9]+)*"
+    r"-v\d+(?:\.\d+)*(?:-rc\d+)?"
+    r"-(?:ios-sim-(?:arm64|x64)|android-x64)"
+    r"\.slices(?:\.tar\.gz|\.tgz|\.zip)$"
 )
 
 # ScriptContract §3.3: with --version omitted the version is read from the repo's
@@ -573,6 +607,10 @@ def resolve_platform(platform_arg, allow_cross):
     if platform_arg not in allowed:
         fail("host '%s' cannot build '%s' (matrix: Engine §3; --allow-cross also does not open targets outside the set)"
              % (host, platform_arg))
+    # Slice targets are cross-compiled by definition (simulator / emulator slices
+    # are never host-native). They MUST be asserted with --allow-cross (Shape contract §4).
+    if platform_arg in CI_SLICE_SLUGS and not allow_cross:
+        fail("CI slice target '%s' requires --allow-cross (Shape contract §4)" % platform_arg)
     if platform_arg != host_native() and platform_arg not in BUILD_STAGE_ONLY:
         if not allow_cross:
             fail("'%s' is not a host-native target; must explicitly add --allow-cross (ScriptContract §3.2)" % platform_arg)
@@ -1314,6 +1352,66 @@ def report_gate(platform_slug, config, paths):
 # ---------------------------------------------------------------------------
 
 
+def _android_api():
+    return os.environ.get("KYLINDRIVER_ANDROID_API", "24").strip() or "24"
+
+
+def _android_ndk():
+    """The Android NDK root: conventional env vars first, then the newest NDK
+    under `ANDROID_HOME` / `ANDROID_SDK_ROOT` (the hosted-runner layout)."""
+    for key in ("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "ANDROID_NDK"):
+        value = os.environ.get(key, "").strip()
+        if value and Path(value).is_dir():
+            return Path(value)
+    for sdk_key in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        sdk = os.environ.get(sdk_key, "").strip()
+        if not sdk:
+            continue
+        ndk_dir = Path(sdk) / "ndk"
+        if not ndk_dir.is_dir():
+            continue
+        versions = sorted((p for p in ndk_dir.iterdir() if p.is_dir()),
+                          key=lambda p: tuple(int(x) for x in p.name.split(".") if x.isdigit()))
+        if versions:
+            return versions[-1]
+    return None
+
+
+def _host_ndk_tag():
+    return {"darwin": "darwin-x86_64", "linux": "linux-x86_64",
+            "windows": "windows-x86_64"}[host_key()]
+
+
+def _android_linker_env(platform_slug):
+    """ScriptContract §3.5: the Android triples have no host linker — cargo needs
+    the NDK's API-level clang wrapper. Derive it here (from ANDROID_NDK_HOME) so
+    a workflow can never silently fall back to the host compiler: without an NDK
+    anchor the build fails closed with the exact blocker."""
+    if platform_slug not in ("android-arm64", "android-x64"):
+        return {}
+    ndk = _android_ndk()
+    arch = "aarch64" if platform_slug == "android-arm64" else "x86_64"
+    if ndk is None:
+        fail("%s needs the Android NDK: set ANDROID_NDK_HOME (or ANDROID_NDK_ROOT) "
+             "to the NDK root, or install an NDK under $ANDROID_HOME/ndk, and "
+             "install the `%s-linux-android` rust target" % (platform_slug, arch))
+    base = (ndk / "toolchains" / "llvm" / "prebuilt" / _host_ndk_tag() / "bin"
+            / ("%s-linux-android%s-clang" % (arch, _android_api())))
+    # Windows NDK ships an extension-less shell script plus a `.cmd` shim; cargo
+    # can exec the shim but not the script (os error 193). Unix has the
+    # extension-less executable only.
+    candidates = ([base.with_name(base.name + ".cmd"), base]
+                  if host_key() == "windows" else [base])
+    linker = next((c for c in candidates if c.is_file()), None)
+    if linker is None:
+        fail("Android NDK linker not found at %s (set KYLINDRIVER_ANDROID_API, "
+             "default 24)" % base)
+    # Literal per-arch linker tokens (ScriptContract §3.5 wiring set).
+    token = {"aarch64": "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER",
+             "x86_64": "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"}[arch]
+    return {token: str(linker)}
+
+
 def _rust_build(base, platform_slug, config, allow_cross=False):
     if platform_slug == "any":
         fail("'any' names no native core slice; pass a real --platform (a "
@@ -1344,7 +1442,9 @@ def _rust_build(base, platform_slug, config, allow_cross=False):
             if shutil.which("swiftc") is None:
                 fail("the iCloud bridge needs swiftc; install the Xcode command line tools")
         cmd += ["--features", features]
-    run(cmd, cwd=str(REPO_ROOT), env=_cargo_env(base))
+    env = _cargo_env(base)
+    env.update(_android_linker_env(platform_slug))
+    run(cmd, cwd=str(REPO_ROOT), env=env)
     if DRY_RUN:
         # `run` was a no-op, so nothing was compiled or generated: never assert on
         # artifacts that this invocation did not produce (release.yml runs exactly
@@ -2083,13 +2183,96 @@ def assert_asset_size(asset):
              % (getattr(asset, "name", asset), size, MAX_ASSET_BYTES))
 
 
+def slice_asset_name(version, platform_slug, ext=".tar.gz"):
+    """CI-slice asset name. Deliberately separate from asset_name(): a slice is
+    never a publish-time asset and must never be validated by the §8 regex."""
+    name = "%s-%s-%s%s%s" % (PRODUCT, version, platform_slug, ".slices", ext)
+    if platform_slug not in CI_SLICE_SLUGS or not SLICE_ASSET_NAME_RE.match(name):
+        fail("invalid CI slice name '%s': only %s are CI slice targets; a device "
+             "target must never masquerade as an emulator slice (PackageConfig "
+             "§8.1 / Engine §3.2)" % (name, ", ".join(CI_SLICE_SLUGS)))
+    return name
+
+
+def _package_slice(args, platform_slug):
+    """Emit one CI slice package into build/dist/slices/ (never build/dist/).
+
+    A CI slice is a real build output (iOS simulator / x86_64 Android emulator)
+    but is never a publish-time asset: `package --slices` archives the staged
+    bin/lib/pkg tree into build/dist/slices/, which `publish` never reads
+    (Engine §3.2 / Shape contract §4).
+    """
+    version = resolve_version(args.version, args.strict)
+    root = ensure_layout(platform_slug, args.config)
+    if not DRY_RUN:
+        SLICES_ROOT.mkdir(parents=True, exist_ok=True)
+    name = slice_asset_name(version, platform_slug)
+    target = SLICES_ROOT / name
+    log("package CI slice %s -> %s" % (platform_slug, target.relative_to(REPO_ROOT)))
+    members = []
+    for subdir in ("bin", "lib", "pkg"):
+        source = root / subdir
+        if source.is_dir():
+            # as_posix(): tar member names use POSIX separators on every host.
+            members.extend(p.relative_to(root).as_posix()
+                           for p in sorted(source.rglob("*")) if p.is_file())
+    if not members:
+        msg = ("build/%s/{bin,lib,pkg} is empty — run "
+               "`build --platform %s --lang rust --allow-cross` first"
+               % (platform_slug, platform_slug))
+        if args.strict:
+            fail(msg + " (fatal under --strict)")
+        log("  Warning: " + msg)
+        return 0
+    if DRY_RUN:
+        log("  [dry-run] would archive " + str(target))
+        return 0
+    # Deterministic archive (same convention as make_tarball): sorted members,
+    # zeroed mtimes and ownership, so the sha256 sidecar is reproducible.
+    import gzip
+    import io
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as tar:
+        for member in members:
+            path = root / member
+            if not path.is_file():
+                continue
+            info = tarfile.TarInfo("%s/%s" % (platform_slug, member))
+            info.size = path.stat().st_size
+            info.mtime = 0
+            info.mode = 0o644
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            with path.open("rb") as handle:
+                tar.addfile(info, handle)
+    with target.open("wb") as handle:
+        with gzip.GzipFile(fileobj=handle, mode="wb", mtime=0) as gz:
+            gz.write(raw.getvalue())
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    (SLICES_ROOT / (name + ".sha256")).write_text(
+        "%s  %s\n" % (digest, name), encoding="utf-8")
+    log("  sha256 %s %s" % (name, digest))
+    return 0
+
+
 def cmd_package(args):
-    """ScriptContract §2.4: input in build/<p>/<c>/, output collected into the SINGLE delivery-staging root build/dist/ (OutputFolder §0 / Engine §2 / SKILL.md)."""
+    """ScriptContract §2.4: input in build/<p>/<c>/, output collected into the SINGLE delivery-staging root build/dist/ (OutputFolder §0 / Engine §2 / SKILL.md). CI slices are emitted into the isolated build/dist/slices/ namespace."""
     platform_slug = resolve_platform(args.platform, args.allow_cross)
+    slices_requested = bool(getattr(args, "slices", False))
+    if slices_requested and platform_slug not in CI_SLICE_SLUGS:
+        fail("--slices is only valid for CI slice targets (Shape contract §4 / "
+             "Engine §3.2): %s; a device target such as 'android-arm64' must "
+             "never masquerade as an emulator slice" % ", ".join(CI_SLICE_SLUGS))
+    if platform_slug in CI_SLICE_SLUGS:
+        # CI slices ARE packaged (Shape contract §4 / ScriptContract §2.4). Output
+        # goes to build/dist/slices/, which `publish` never reads (Engine §3.2).
+        return _package_slice(args, platform_slug)
     if platform_slug in BUILD_STAGE_ONLY:
-        # wasm32 / ios-sim-* are build-time-only slugs: they have no native tarball
-        # asset (the contract forbids them in asset names). Failing loudly beats a
-        # silent success that uploads nothing.
+        # wasm32 is a build-time-only slug: it has no native tarball asset (the
+        # contract forbids it in asset names). Failing loudly beats a silent
+        # success that uploads nothing.
         fail("'%s' is a build-time-only slug with no native asset; package the "
              "wasm binding with `--lang js-lite --platform any`" % platform_slug)
     version = resolve_version(args.version, args.strict)
@@ -2859,6 +3042,9 @@ def main():
     add_common(p_clean)
     p_package = subparsers.add_parser("package", help="collect and rename (ScriptContract §2.4)")
     add_common(p_package)
+    p_package.add_argument("--slices", action="store_true",
+                           help="package a CI slice (ios-sim-* / android-x64) into "
+                                "build/dist/slices/; never a publish asset (Shape contract §4)")
     p_publish = subparsers.add_parser("publish", help="build + publish (ScriptContract §2.5)")
     add_common(p_publish)
 

@@ -1,24 +1,40 @@
 {
   "evidence": {
+    "binding:arkts": "wrappers/arkts/oh-package.json5:1",
     "binding:cpp": "wrappers/arkts/CMakeLists.txt:1",
     "binding:dart": "wrappers/dart/pubspec.yaml:1",
     "binding:go": "wrappers/go/go.mod:1",
     "binding:java": "wrappers/java/build.gradle:1",
+    "binding:js-lite": "wrappers/js-lite/package.json:1",
+    "binding:kotlin": "wrappers/kotlin/.gitignore:1",
     "binding:node": "wrappers/js-lite/package.json:1",
     "binding:python": "wrappers/python/pyproject.toml:1",
     "binding:rust": "wrappers/js-lite/Cargo.toml:1",
     "binding:swift": "wrappers/swift/Package.swift:1",
     "client": "Cargo.toml:1"
   },
-  "exemptions": [],
+  "exemptions": [
+    {
+      "surface": "binding:arkts",
+      "owner": "KylinLab/KylinDriver maintainers",
+      "reason": "The arkts .har stages only on ohos-arm64 and its build probes hvigorw+ohpm; neither Woodpecker agent nor a hosted runner carries a verified OHOS build toolchain (user-config/woodpecker-info.md fleet facts, checked 2026-12-31), so no track can run a real `package --lang arkts` row yet. Follow-up: provision ohpm+hvigorw on a builder and replace this exemption with the row.",
+      "signed_at": "2026-12-31",
+      "expires_at": "2027-03-31",
+      "linked_plan": "KylinDriver projects/todo/TODO-013"
+    }
+  ],
+  "native_sdk_slices": [],
   "notes": [],
   "shape": "client+sdk",
   "surfaces": {
     "bindings": [
+      "arkts",
       "cpp",
       "dart",
       "go",
       "java",
+      "js-lite",
+      "kotlin",
       "node",
       "python",
       "rust",
