@@ -47,6 +47,10 @@ from with_git_env import (  # noqa: E402 — TODO-027 scoped non-interactive boo
 )
 
 PRODUCT = "kylindriver"
+# Skill-contract stamp (drift gate): identifies the generator contract version
+# this script was emitted from. check_skill_contract_drift.py verifies it in CI
+# and fails when a hand edit or stale generated file diverges from the skill.
+SKILL_CONTRACT = "app-release-build-script-creator/2"
 # ── Lightweight run switches (Build Entry Contract improvement, B5) ──────────────
 # DRY_RUN makes run()/rmtree()/ensure_layout()/copy2() no-ops: the script can be run
 # every day with zero side effects, which is the whole point of a single entry point.
