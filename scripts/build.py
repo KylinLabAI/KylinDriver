@@ -425,10 +425,12 @@ def fail(msg):
 
 
 def host_key():
-    system = platform_mod.system().lower()
-    if system == "darwin":
+    # sys.platform is in-process: platform.system() on Windows Python 3.14
+    # can fall back to shelling out to `ver` (WMI unavailable), which breaks
+    # hermetic callers that mock subprocess.run.
+    if sys.platform == "darwin":
         return "darwin"
-    if system == "windows":
+    if sys.platform.startswith("win"):
         return "windows"
     return "linux"
 
