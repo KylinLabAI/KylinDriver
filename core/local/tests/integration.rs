@@ -428,6 +428,90 @@ fn explicit_sync_flushes_backed_off_queue_immediately() {
     }
 }
 
+/// Regression (TODO-016): reopening a client over an existing data directory
+/// must let the explicit reconnect sync drain a restored queue row even when
+/// the worker's retry timer fires before the host reconnects. With an empty
+/// in-memory credential store that pre-connect retry fails `KD_E_AUTH_REQUIRED`
+/// and parks the row as dead-letter (`attempts > 20`); the reconnect sync must
+/// revive and flush it within the documented two-second reconnect bound.
+#[test]
+fn reopened_client_reconnect_sync_revives_and_flushes_restored_queue_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = "p-restart";
+    {
+        let first = test_client(dir.path());
+        add_provider(&first, provider, "webdav");
+        let offline = MemoryConnector::new();
+        offline.fail_next(1);
+        first
+            .sync_engine()
+            .register_connector(provider, Arc::new(offline));
+        first.put(provider, "queued.txt", b"after restart").unwrap();
+        wait_for("first offline failure recorded", || {
+            first
+                .meta()
+                .due_queue(i64::MAX, 10)
+                .unwrap()
+                .iter()
+                .any(|item| item.last_error.is_some())
+        });
+        let mut armed = first.meta().due_queue(i64::MAX, 10).unwrap();
+        let item = armed.remove(0);
+        // Make the retry due immediately so the reopened client's worker runs it
+        // before connect() has populated the fresh credential store/connector.
+        first
+            .meta()
+            .fail_queue(item.id, 1, Some(now_ms() - 1), "offline")
+            .unwrap();
+    }
+
+    let mut config = ClientConfig::new(dir.path().to_string_lossy().to_string());
+    config.interval_ms = 60_000;
+    config.cred_store = Some(Arc::new(MemoryCredStore::new()));
+    config.logger = Some(Arc::new(NullLogger));
+    let reopened = StorageClient::new(config).expect("reopen client");
+    wait_for("pre-connect retry parked the restored row", || {
+        reopened.queue_stats().unwrap().0 == 0
+    });
+
+    // Host reconnect: credentials/connector are now available and the host asks
+    // for a sync. The parked row must be revived and flushed, not left stuck.
+    let connector = MemoryConnector::new();
+    reopened
+        .sync_engine()
+        .register_connector(provider, Arc::new(connector.clone()));
+    let started = Instant::now();
+    reopened
+        .sync(
+            provider,
+            SyncOptions {
+                restore_probe: false,
+            },
+        )
+        .unwrap();
+    let mut drained_at = None;
+    while started.elapsed() < Duration::from_secs(2) {
+        if reopened.queue_stats().unwrap().0 == 0
+            && connector.bytes_of("queued.txt").as_deref() == Some(&b"after restart"[..])
+        {
+            drained_at = Some(started.elapsed());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        connector.bytes_of("queued.txt").as_deref(),
+        Some(&b"after restart"[..]),
+        "reconnect sync must revive and flush the restored dead-letter row"
+    );
+    assert_eq!(reopened.queue_stats().unwrap().0, 0);
+    let drained_at = drained_at.expect("reconnect sync did not drain within the two-second bound");
+    assert!(
+        drained_at < Duration::from_secs(2),
+        "reconnect sync after restart took {drained_at:?}"
+    );
+}
+
 /// A local write kick must keep honouring the stored retry backoff for older
 /// failed rows; only an explicit sync request releases them.
 #[test]

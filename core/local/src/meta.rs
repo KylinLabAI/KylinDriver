@@ -32,10 +32,13 @@ pub trait MetaStore: Send + Sync {
     ) -> Result<()>;
     fn queue_stats(&self) -> Result<(u32, Option<i64>)>;
 
-    /// Clear `next_retry_at` on every live queue row of `provider_id` so an
-    /// explicit reconnect sync can attempt them immediately. `attempts` is kept
-    /// so automatic retries still back off and stay capped.
-    fn clear_queue_backoff(&self, provider_id: &str) -> Result<()>;
+    /// Release every queued write of `provider_id` for an explicit reconnect
+    /// sync: clear any retry timestamp and revive dead-letter rows
+    /// (`attempts > 20`) so a reconnect/manual sync retries writes parked while
+    /// credentials or the transport were unavailable. Live rows keep their
+    /// `attempts` so automatic retries still back off and stay capped. Returns
+    /// how many parked/dead-letter rows were revived for trace logging.
+    fn clear_queue_backoff(&self, provider_id: &str) -> Result<u32>;
 
     /// Earliest scheduled retry time across live queue rows, or `None` when no
     /// row is waiting on a retry timer.
@@ -492,15 +495,22 @@ impl MetaStore for SqliteStore {
         })
     }
 
-    fn clear_queue_backoff(&self, provider_id: &str) -> Result<()> {
+    fn clear_queue_backoff(&self, provider_id: &str) -> Result<u32> {
         self.with_conn(|conn| {
+            let revived: u32 = conn.query_row(
+                "SELECT COUNT(*) FROM queue_items WHERE provider_id = ?1 AND attempts > 20",
+                params![provider_id],
+                |r| r.get(0),
+            )?;
             conn.execute(
                 "UPDATE queue_items
-                 SET next_retry_at = NULL
-                 WHERE provider_id = ?1 AND attempts <= 20 AND next_retry_at IS NOT NULL",
+                 SET next_retry_at = NULL,
+                     attempts = CASE WHEN attempts > 20 THEN 0 ELSE attempts END
+                 WHERE provider_id = ?1
+                   AND (next_retry_at IS NOT NULL OR attempts > 20)",
                 params![provider_id],
             )?;
-            Ok(())
+            Ok(revived)
         })
     }
 
@@ -939,19 +949,23 @@ impl MetaStore for HostKvStore {
         Ok((count, oldest))
     }
 
-    fn clear_queue_backoff(&self, provider_id: &str) -> Result<()> {
+    fn clear_queue_backoff(&self, provider_id: &str) -> Result<u32> {
+        let mut revived = 0u32;
         for key in self.kv.list("q:")? {
             if let Some(mut item) = self.get_json::<QueueItem>(&key)? {
                 if item.provider_id == provider_id
-                    && item.attempts <= 20
-                    && item.next_retry_at.is_some()
+                    && (item.next_retry_at.is_some() || item.attempts > 20)
                 {
                     item.next_retry_at = None;
+                    if item.attempts > 20 {
+                        item.attempts = 0;
+                        revived += 1;
+                    }
                     self.set_json(&key, &item)?;
                 }
             }
         }
-        Ok(())
+        Ok(revived)
     }
 
     fn earliest_retry_at(&self) -> Result<Option<i64>> {
@@ -1329,23 +1343,43 @@ mod tests {
                 &cid,
             ))
             .unwrap();
+        let d = store
+            .enqueue(QueueItem::new(
+                "p1",
+                "d.txt",
+                "put",
+                Some("b4".into()),
+                &cid,
+            ))
+            .unwrap();
         store.fail_queue(a, 1, Some(500), "network").unwrap();
         store.fail_queue(b, 1, Some(900), "network").unwrap();
         store.fail_queue(c, 1, Some(300), "network").unwrap();
+        store.fail_queue(d, 21, None, "auth").unwrap();
         assert_eq!(store.earliest_retry_at().unwrap(), Some(300));
 
-        store.clear_queue_backoff("p1").unwrap();
+        assert_eq!(store.clear_queue_backoff("p1").unwrap(), 1);
         // Only p1 is released; p2 stays armed and still drives the earliest retry.
+        // The p1 dead-letter row is revived while live attempts stay untouched.
         assert_eq!(store.earliest_retry_at().unwrap(), Some(300));
         let due: Vec<QueueItem> = store.due_queue(100, 10).unwrap();
-        assert_eq!(due.len(), 2);
+        assert_eq!(due.len(), 3);
         assert!(due.iter().all(|i| i.provider_id == "p1"));
         assert!(due.iter().all(|i| i.next_retry_at.is_none()));
-        assert!(due.iter().all(|i| i.attempts == 1));
+        assert_eq!(
+            due.iter().filter(|i| i.attempts == 1).count(),
+            2,
+            "live rows keep their attempt count"
+        );
+        assert_eq!(
+            due.iter().filter(|i| i.attempts == 0).count(),
+            1,
+            "dead-letter row is revived"
+        );
 
-        store.clear_queue_backoff("p2").unwrap();
+        assert_eq!(store.clear_queue_backoff("p2").unwrap(), 0);
         assert_eq!(store.earliest_retry_at().unwrap(), None);
-        assert_eq!(store.due_queue(100, 10).unwrap().len(), 3);
+        assert_eq!(store.due_queue(100, 10).unwrap().len(), 4);
     }
 
     #[test]
@@ -1381,21 +1415,32 @@ mod tests {
                 &cid,
             ))
             .unwrap();
+        let d = store
+            .enqueue(QueueItem::new(
+                "p1",
+                "d.txt",
+                "put",
+                Some("b4".into()),
+                &cid,
+            ))
+            .unwrap();
         store.fail_queue(a, 1, Some(500), "network").unwrap();
         store.fail_queue(b, 1, Some(900), "network").unwrap();
         store.fail_queue(c, 1, Some(300), "network").unwrap();
+        store.fail_queue(d, 21, None, "auth").unwrap();
         assert_eq!(store.earliest_retry_at().unwrap(), Some(300));
 
-        store.clear_queue_backoff("p1").unwrap();
+        assert_eq!(store.clear_queue_backoff("p1").unwrap(), 1);
         assert_eq!(store.earliest_retry_at().unwrap(), Some(300));
         let due: Vec<QueueItem> = store.due_queue(100, 10).unwrap();
-        assert_eq!(due.len(), 2);
+        assert_eq!(due.len(), 3);
         assert!(due.iter().all(|i| i.provider_id == "p1"));
         assert!(due.iter().all(|i| i.next_retry_at.is_none()));
-        assert!(due.iter().all(|i| i.attempts == 1));
+        assert_eq!(due.iter().filter(|i| i.attempts == 1).count(), 2);
+        assert_eq!(due.iter().filter(|i| i.attempts == 0).count(), 1);
 
-        store.clear_queue_backoff("p2").unwrap();
+        assert_eq!(store.clear_queue_backoff("p2").unwrap(), 0);
         assert_eq!(store.earliest_retry_at().unwrap(), None);
-        assert_eq!(store.due_queue(100, 10).unwrap().len(), 3);
+        assert_eq!(store.due_queue(100, 10).unwrap().len(), 4);
     }
 }

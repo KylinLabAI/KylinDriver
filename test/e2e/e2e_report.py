@@ -100,8 +100,10 @@ def scratch(name: str) -> Path:
     return base
 
 
-# TODO-015: a reconnect sync is a reconnect signal and must drain the queued
-# offline write within roughly two seconds, independent of the retry backoff.
+# Reconnect contract (TODO-015/TODO-016): an explicit sync is a reconnect
+# signal. It releases the provider's live and restored queue rows immediately
+# (no retry-backoff wait), so the engine bound for the queue drain is one local
+# flush plus connector write, asserted within two seconds on every platform.
 RECONNECT_DRAIN_TIMEOUT = 2.0
 
 
@@ -732,13 +734,23 @@ def case_xe_17(ctx: Ctx, meta: dict) -> tuple[str, str]:
         third = open_client("xe17-third")
         provider = ctx.connect(third, server.url)
         providers.append(provider)
-        # The reconnect sync is a reconnect signal: one request must drain the
-        # armed queue row within the bounded latency.
+        # The reconnect sync is a reconnect signal: one request must release and
+        # drain the restored queue row regardless of any worker retry/connect
+        # activity. Observe pending and remote state separately so a parked row
+        # reports which condition failed instead of hiding it in one predicate.
         expect(abi.sync(third, provider), KD_OK, "kd_sync after restart")
+        deadline = time.monotonic() + RECONNECT_DRAIN_TIMEOUT
+        # Check remote bytes first: a parked row is excluded from queue_stats, so
+        # pending == 0 alone cannot distinguish a drained row from a stuck one.
+        wait_for(
+            "queued upload after restart",
+            lambda: server.bytes_of(queued_path) == queued,
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
         wait_for(
             "queue drain after restart",
-            lambda: abi.queue_stats(third)[1] == 0 and server.bytes_of(queued_path) == queued,
-            timeout=RECONNECT_DRAIN_TIMEOUT,
+            lambda: abi.queue_stats(third)[1] == 0,
+            timeout=max(0.0, deadline - time.monotonic()),
         )
 
         ctx.hashes[queued_path] = sha256(queued)
