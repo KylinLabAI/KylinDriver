@@ -79,7 +79,11 @@ steps:
       # NATIVE build (no cross linker). crates.io is unreachable from this LAN, but the
       # Windows `cargo` steps above already populated build/.cache/cargo inside THIS
       # checkout, and WSL reaches the same directory through /mnt/c.
-      - wsl --cd "%CD%" bash -lc "python3 %SCRIPT% test --lang rust --version %TAG% --strict"
+      # The WSL login env may carry an ambient HTTP(S)_PROXY (BASH_ENV) whose
+      # NO_PROXY uses an `127.*` wildcard that reqwest's Linux matcher does not
+      # normalise, so loopback integration tests would be sent through the proxy.
+      # Pin the literal loopback hosts for the test run.
+      - wsl --cd "%CD%" bash -lc "NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost python3 %SCRIPT% test --lang rust --version %TAG% --strict"
       - wsl --cd "%CD%" bash -lc "python3 %SCRIPT% build --platform linux-x64 --lang rust --version %TAG% --allow-cross --strict"
       - wsl --cd "%CD%" bash -lc "python3 %SCRIPT% package --platform linux-x64 --lang rust --version %TAG% --allow-cross --strict"
       - dir build\dist
