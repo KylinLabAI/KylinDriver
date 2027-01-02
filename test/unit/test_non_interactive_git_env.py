@@ -466,7 +466,11 @@ class CallSiteTests(unittest.TestCase):
         args = argparse.Namespace(app="", platform="auto", lang="all", version="",
                                   strict=False, force_install=True, skip_install=False,
                                   negative_missing_lib=False)
+        # Pin platform detection: on Windows, platform.system() can fall back
+        # to shelling out to `ver` through subprocess.check_output when WMI is
+        # unavailable, which the mocked subprocess.run below would intercept.
         with mock.patch.object(BUILD, "DRY_RUN", False), \
+                mock.patch.object(BUILD.platform_mod, "system", return_value="Linux"), \
                 mock.patch.object(BUILD.subprocess, "run",
                                   return_value=mock.Mock(returncode=0)) as run_mock, \
                 redirect_stdout(io.StringIO()):
