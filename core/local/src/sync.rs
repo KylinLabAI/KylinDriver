@@ -24,6 +24,8 @@ use crate::oauth::{
     refresh_access_token, OAuthClientConfig, DEFAULT_REDIRECT_URI, GOOGLE_AUTHORIZE,
 };
 use crate::vault::Vault;
+#[cfg(feature = "native")]
+use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "native")]
@@ -203,58 +205,80 @@ impl SyncEngine {
                 Some(Duration::from_millis(interval))
             };
             let mut next_periodic = periodic_delay.map(|delay| Instant::now() + delay);
+            let mut pending: VecDeque<SyncRequest> = VecDeque::new();
             loop {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                let retry_delay = weak
-                    .upgrade()
-                    .and_then(|engine| engine.next_retry_delay(periodic_delay.is_some()));
-                let wait = match (next_periodic, retry_delay) {
-                    (Some(periodic), Some(retry)) => Some(
-                        periodic
-                            .saturating_duration_since(Instant::now())
-                            .min(retry),
-                    ),
-                    (Some(periodic), None) => {
-                        Some(periodic.saturating_duration_since(Instant::now()))
-                    }
-                    (None, Some(retry)) => Some(retry),
-                    (None, None) => None,
-                };
-                let received = match wait {
-                    Some(wait) => rx.recv_timeout(wait),
-                    None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                };
-                match received {
-                    Ok(request) => {
-                        if request.shutdown {
-                            break;
+                if pending.is_empty() {
+                    let retry_delay = weak
+                        .upgrade()
+                        .and_then(|engine| engine.next_retry_delay(periodic_delay.is_some()));
+                    let wait = match (next_periodic, retry_delay) {
+                        (Some(periodic), Some(retry)) => Some(
+                            periodic
+                                .saturating_duration_since(Instant::now())
+                                .min(retry),
+                        ),
+                        (Some(periodic), None) => {
+                            Some(periodic.saturating_duration_since(Instant::now()))
                         }
-                        if let Some(engine) = weak.upgrade() {
-                            let _ = engine.handle_request(request);
-                        }
-                        if let Some(delay) = periodic_delay {
-                            next_periodic = Some(Instant::now() + delay);
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => {
-                        let periodic_due = next_periodic
-                            .map(|at| Instant::now() >= at)
-                            .unwrap_or(false);
-                        if periodic_due {
-                            if let Some(delay) = periodic_delay {
-                                next_periodic = Some(Instant::now() + delay);
+                        (None, Some(retry)) => Some(retry),
+                        (None, None) => None,
+                    };
+                    let received = match wait {
+                        Some(wait) => rx.recv_timeout(wait),
+                        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    match received {
+                        Ok(request) => {
+                            pending.push_back(request);
+                            while let Ok(more) = rx.try_recv() {
+                                pending.push_back(more);
                             }
-                            if let Some(engine) = weak.upgrade() {
-                                let _ = engine.periodic();
-                            }
-                        } else if let Some(engine) = weak.upgrade() {
-                            engine.log_retry_wake();
-                            let _ = engine.flush_all();
                         }
+                        Err(RecvTimeoutError::Timeout) => {
+                            let periodic_due = next_periodic
+                                .map(|at| Instant::now() >= at)
+                                .unwrap_or(false);
+                            if periodic_due {
+                                if let Some(delay) = periodic_delay {
+                                    next_periodic = Some(Instant::now() + delay);
+                                }
+                                if let Some(engine) = weak.upgrade() {
+                                    let _ = engine.periodic();
+                                }
+                            } else if let Some(engine) = weak.upgrade() {
+                                engine.log_retry_wake();
+                                let _ = engine.flush_all();
+                            }
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
-                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                // Requests stay serialized, but an explicit reconnect force-flush
+                // must not sit behind queued non-forced passes that skip its row.
+                // A shutdown keeps its FIFO position so an earlier queued sync is
+                // still handled before teardown.
+                let cutoff = pending
+                    .iter()
+                    .position(|r| r.shutdown)
+                    .unwrap_or(pending.len());
+                if cutoff == 0 {
+                    break;
+                }
+                let request = pending
+                    .iter()
+                    .take(cutoff)
+                    .position(|r| r.force_flush)
+                    .and_then(|pos| pending.remove(pos))
+                    .unwrap_or_else(|| pending.pop_front().expect("pending is non-empty"));
+                if let Some(engine) = weak.upgrade() {
+                    let _ = engine.handle_request(request);
+                }
+                if let Some(delay) = periodic_delay {
+                    next_periodic = Some(Instant::now() + delay);
                 }
             }
         });
@@ -289,6 +313,20 @@ impl SyncEngine {
 
     #[cfg(feature = "native")]
     pub fn request_sync(&self, provider_id: &str, restore_probe: bool) -> Result<()> {
+        // Release restored/armed rows before waking the worker so a reconnect
+        // sync is not stuck behind a future retry timestamp (or a dead-letter
+        // row parked by a pre-connect retry without credentials), and surface
+        // store errors synchronously to the host.
+        let revived = self.meta.clear_queue_backoff(provider_id)?;
+        if revived > 0 {
+            self.logger.log(
+                Level::Info,
+                "sync",
+                &format!(
+                    "provider={provider_id} reconnect sync revived {revived} parked queue row(s)"
+                ),
+            );
+        }
         self.tx
             .send(SyncRequest {
                 provider_id: Some(provider_id.to_string()),
@@ -329,7 +367,16 @@ impl SyncEngine {
                 "provider={provider_id} reconnect sync force-flush restore_probe={restore_probe}"
             ),
         );
-        self.meta.clear_queue_backoff(provider_id)?;
+        let revived = self.meta.clear_queue_backoff(provider_id)?;
+        if revived > 0 {
+            self.logger.log(
+                Level::Info,
+                "sync",
+                &format!(
+                    "provider={provider_id} reconnect sync revived {revived} parked queue row(s)"
+                ),
+            );
+        }
         self.flush_all()?;
         self.sync_pass(provider_id, restore_probe)
     }
@@ -546,7 +593,6 @@ impl SyncEngine {
                         request.restore_probe
                     ),
                 );
-                self.meta.clear_queue_backoff(&pid)?;
             }
             self.flush_all()?;
             return self.sync_pass(&pid, request.restore_probe);
@@ -630,7 +676,8 @@ impl SyncEngine {
                     }
                     let retryable = err.code.retryable();
                     let attempts = item.attempts + 1;
-                    let next = if retryable {
+                    let exhausted = retryable && attempts > 20;
+                    let next = if retryable && !exhausted {
                         Some(now_ms() + backoff_ms(attempts))
                     } else {
                         None
@@ -642,14 +689,34 @@ impl SyncEngine {
                         next,
                         &format!("{} {}", err.code, err.message),
                     )?;
-                    self.logger.log(
-                        Level::Debug,
-                        "sync",
-                        &format!(
-                            "provider={provider_id} queued write retry scheduled: attempt={stored_attempts} max_attempts=20 delay_ms={}",
-                            next.map(|at| (at - now_ms()).max(0)).unwrap_or(0)
-                        ),
-                    );
+                    if stored_attempts <= 20 {
+                        self.logger.log(
+                            Level::Debug,
+                            "sync",
+                            &format!(
+                                "provider={provider_id} queued write retry scheduled: attempt={stored_attempts} max_attempts=20 delay_ms={}",
+                                next.map(|at| (at - now_ms()).max(0)).unwrap_or(0)
+                            ),
+                        );
+                    } else if exhausted {
+                        self.logger.log(
+                            Level::Warn,
+                            "sync",
+                            &format!(
+                                "provider={provider_id} queued write parked after retry cap exhausted: attempt={stored_attempts} max_attempts=20 error={} {}",
+                                err.code, err.message
+                            ),
+                        );
+                    } else {
+                        self.logger.log(
+                            Level::Warn,
+                            "sync",
+                            &format!(
+                                "provider={provider_id} queued write parked after non-retryable error: attempt={stored_attempts} error={} {}",
+                                err.code, err.message
+                            ),
+                        );
+                    }
                     if err.code == KdCode::AuthRequired {
                         if let Some(mut provider) = self.meta.get_provider(&provider_id)? {
                             provider.status = PROVIDER_AUTH_REQUIRED.to_string();
