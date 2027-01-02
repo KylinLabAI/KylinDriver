@@ -43,6 +43,10 @@ BUILD = REPO / "build"
 # Envelope scheme v1 (crypto-vault module): scheme byte 0x01, then salt/nonce.
 VAULT_SCHEME_V1 = 0x01
 
+# TODO-015: a reconnect sync is a reconnect signal and must drain the queued
+# offline write within roughly two seconds, independent of the retry backoff.
+RECONNECT_DRAIN_TIMEOUT = 2.0
+
 
 class E2ECore(unittest.TestCase):
     def setUp(self) -> None:
@@ -174,6 +178,8 @@ class E2ECore(unittest.TestCase):
         outage = OutageThenProvider()
         self.providers.append(outage)
         client = self.client("offline")
+        status_events: list[dict] = []
+        client.on_status(status_events.append)
         provider = self.provider(client, "webdav", outage.url, "Outage NAS")
 
         # Network drops after connecting: the save is still confirmed instantly
@@ -181,13 +187,29 @@ class E2ECore(unittest.TestCase):
         outage.stop()
         provider.put("offline/a.txt", b"queued write")
         self.assertEqual(client.queue_stats()[0], 1, "item must be durable in the queue")
+        # Deterministic ordering (TODO-015): wait until the worker has actually
+        # attempted the offline flush and failed, so the queue row is armed with
+        # a retry timestamp before the provider comes back.
+        wait_for(
+            "offline flush attempt (Error)",
+            lambda: any(event["state"] == "error" for event in status_events),
+        )
         self.assertIsNone(outage.bytes_of("offline/a.txt"))
 
-        # Reconnect: a pass flushes the queue and lands the file remotely.
+        # Reconnect: the explicit sync is a reconnect signal and must flush the
+        # backed-off queue immediately, landing the file within the bound.
         outage.start()
         provider.sync()
-        wait_for("queued upload after reconnect", lambda: outage.bytes_of("offline/a.txt") == b"queued write")
-        wait_for("queue drains", lambda: client.queue_stats()[0] == 0)
+        wait_for(
+            "queue drains after reconnect",
+            lambda: client.queue_stats()[0] == 0,
+            timeout=RECONNECT_DRAIN_TIMEOUT,
+        )
+        wait_for(
+            "queued upload after reconnect",
+            lambda: outage.bytes_of("offline/a.txt") == b"queued write",
+            timeout=RECONNECT_DRAIN_TIMEOUT,
+        )
         self.assertEqual(provider.get("offline/a.txt"), b"queued write")
 
     # -- E2E-VAULT-1 / -2 / -4 (feature: privacy-lock) ----------------------

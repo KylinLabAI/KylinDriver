@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "native")]
 use std::thread::{self, JoinHandle};
 #[cfg(feature = "native")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct SyncPolicy {
@@ -58,6 +58,9 @@ impl Default for SyncPolicy {
 struct SyncRequest {
     provider_id: Option<String>,
     restore_probe: bool,
+    /// Explicit host sync request (reconnect signal): release the provider's
+    /// queued writes from their retry backoff and flush immediately.
+    force_flush: bool,
     shutdown: bool,
 }
 
@@ -193,30 +196,66 @@ impl SyncEngine {
         let weak: Weak<SyncEngine> = Arc::downgrade(self);
         let stop = self.stop.clone();
         let interval = self.policy.interval_ms;
-        let handle = thread::spawn(move || loop {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            let received = if interval == 0 {
-                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        let handle = thread::spawn(move || {
+            let periodic_delay = if interval == 0 {
+                None
             } else {
-                rx.recv_timeout(Duration::from_millis(interval))
+                Some(Duration::from_millis(interval))
             };
-            match received {
-                Ok(request) => {
-                    if request.shutdown {
-                        break;
-                    }
-                    if let Some(engine) = weak.upgrade() {
-                        let _ = engine.handle_request(request);
-                    }
+            let mut next_periodic = periodic_delay.map(|delay| Instant::now() + delay);
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    break;
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Some(engine) = weak.upgrade() {
-                        let _ = engine.periodic();
+                let retry_delay = weak
+                    .upgrade()
+                    .and_then(|engine| engine.next_retry_delay(periodic_delay.is_some()));
+                let wait = match (next_periodic, retry_delay) {
+                    (Some(periodic), Some(retry)) => Some(
+                        periodic
+                            .saturating_duration_since(Instant::now())
+                            .min(retry),
+                    ),
+                    (Some(periodic), None) => {
+                        Some(periodic.saturating_duration_since(Instant::now()))
                     }
+                    (None, Some(retry)) => Some(retry),
+                    (None, None) => None,
+                };
+                let received = match wait {
+                    Some(wait) => rx.recv_timeout(wait),
+                    None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match received {
+                    Ok(request) => {
+                        if request.shutdown {
+                            break;
+                        }
+                        if let Some(engine) = weak.upgrade() {
+                            let _ = engine.handle_request(request);
+                        }
+                        if let Some(delay) = periodic_delay {
+                            next_periodic = Some(Instant::now() + delay);
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        let periodic_due = next_periodic
+                            .map(|at| Instant::now() >= at)
+                            .unwrap_or(false);
+                        if periodic_due {
+                            if let Some(delay) = periodic_delay {
+                                next_periodic = Some(Instant::now() + delay);
+                            }
+                            if let Some(engine) = weak.upgrade() {
+                                let _ = engine.periodic();
+                            }
+                        } else if let Some(engine) = weak.upgrade() {
+                            engine.log_retry_wake();
+                            let _ = engine.flush_all();
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
             }
         });
         if let Ok(mut slot) = self.worker.lock() {
@@ -235,6 +274,7 @@ impl SyncEngine {
             .send(SyncRequest {
                 provider_id: provider_id.map(str::to_string),
                 restore_probe: false,
+                force_flush: false,
                 shutdown: false,
             })
             .map_err(|_| KdError::internal("sync worker is not running"))
@@ -253,6 +293,7 @@ impl SyncEngine {
             .send(SyncRequest {
                 provider_id: Some(provider_id.to_string()),
                 restore_probe,
+                force_flush: true,
                 shutdown: false,
             })
             .map_err(|_| KdError::internal("sync worker is not running"))
@@ -281,6 +322,14 @@ impl SyncEngine {
             }
         }
         let _guard = PassGuard(&self.in_sync);
+        self.logger.log(
+            Level::Info,
+            "sync",
+            &format!(
+                "provider={provider_id} reconnect sync force-flush restore_probe={restore_probe}"
+            ),
+        );
+        self.meta.clear_queue_backoff(provider_id)?;
         self.flush_all()?;
         self.sync_pass(provider_id, restore_probe)
     }
@@ -464,16 +513,43 @@ impl SyncEngine {
         Ok(Arc::new(UnavailableConnector::new(info)))
     }
 
+    /// Delay until the earliest queued retry time, or `None` when automatic
+    /// retries are disabled (`interval_ms == 0`) or no row is waiting on a timer.
+    #[cfg(feature = "native")]
+    fn next_retry_delay(&self, schedule_retries: bool) -> Option<Duration> {
+        if !schedule_retries {
+            return None;
+        }
+        let earliest = self.meta.earliest_retry_at().ok().flatten()?;
+        let wait_ms = earliest.saturating_sub(now_ms()).max(0) as u64;
+        Some(Duration::from_millis(wait_ms))
+    }
+
+    #[cfg(feature = "native")]
+    fn log_retry_wake(&self) {
+        self.logger.log(
+            Level::Info,
+            "sync",
+            "retry wake: flushing queued writes whose retry time is due",
+        );
+    }
+
     #[cfg(feature = "native")]
     fn handle_request(&self, request: SyncRequest) -> Result<()> {
-        if request.restore_probe {
-            if let Some(pid) = request.provider_id {
-                return self.sync_pass(&pid, true);
-            }
-        }
         if let Some(pid) = request.provider_id {
+            if request.force_flush {
+                self.logger.log(
+                    Level::Info,
+                    "sync",
+                    &format!(
+                        "provider={pid} reconnect sync force-flush restore_probe={}",
+                        request.restore_probe
+                    ),
+                );
+                self.meta.clear_queue_backoff(&pid)?;
+            }
             self.flush_all()?;
-            return self.sync_pass(&pid, false);
+            return self.sync_pass(&pid, request.restore_probe);
         }
         self.flush_all()?;
         for provider in self.meta.list_providers()? {
@@ -566,6 +642,14 @@ impl SyncEngine {
                         next,
                         &format!("{} {}", err.code, err.message),
                     )?;
+                    self.logger.log(
+                        Level::Debug,
+                        "sync",
+                        &format!(
+                            "provider={provider_id} queued write retry scheduled: attempt={stored_attempts} max_attempts=20 delay_ms={}",
+                            next.map(|at| (at - now_ms()).max(0)).unwrap_or(0)
+                        ),
+                    );
                     if err.code == KdCode::AuthRequired {
                         if let Some(mut provider) = self.meta.get_provider(&provider_id)? {
                             provider.status = PROVIDER_AUTH_REQUIRED.to_string();
@@ -960,6 +1044,7 @@ impl SyncEngine {
         let _ = self.tx.send(SyncRequest {
             provider_id: None,
             restore_probe: false,
+            force_flush: false,
             shutdown: true,
         });
         let handle = self.worker.lock().ok().and_then(|mut slot| slot.take());

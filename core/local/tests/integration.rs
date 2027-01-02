@@ -8,7 +8,7 @@
 mod common;
 
 use common::{FakeCloudKit, FakeDav, FakeDriveKit, MemoryConnector};
-use kylindriver::api::{ClientConfig, ConnectRequest, StorageClient};
+use kylindriver::api::{ClientConfig, ConnectRequest, StorageClient, SyncOptions};
 use kylindriver::connector::huawei::HuaweiDriveConnector;
 use kylindriver::connector::icloud::ICloudConnector;
 use kylindriver::connector::webdav::WebDavConnector;
@@ -360,6 +360,165 @@ fn queued_write_retries_after_backoff_and_then_succeeds() {
         .unwrap();
     assert_eq!(record.state, STATE_CLEAN);
     assert!(record.remote_marker.is_some());
+}
+
+/// An explicit host sync request (with or without the restore probe) is the
+/// reconnect signal: queued writes armed with a future retry time must flush
+/// immediately and emit the normal status events instead of waiting for the
+/// backoff or the periodic tick.
+#[test]
+fn explicit_sync_flushes_backed_off_queue_immediately() {
+    for restore_probe in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let client = test_client(dir.path());
+        let provider = "p-reconnect";
+        add_provider(&client, provider, "webdav");
+        let connector = MemoryConnector::new();
+        connector.fail_next(1);
+        client
+            .sync_engine()
+            .register_connector(provider, Arc::new(connector.clone()));
+        let sink = Arc::new(CollectingSink::new());
+        client.status_hub().set_sink(Some(sink.clone()));
+
+        client.put(provider, "a.txt", b"payload").unwrap();
+        wait_for("first failure recorded", || {
+            client
+                .meta()
+                .due_queue(i64::MAX, 10)
+                .unwrap()
+                .iter()
+                .any(|item| item.last_error.is_some())
+        });
+        let mut armed = client.meta().due_queue(i64::MAX, 10).unwrap();
+        let item = armed.remove(0);
+        assert!(
+            item.next_retry_at.is_some_and(|at| at > now_ms()),
+            "the first failure must arm a future retry: {item:?}"
+        );
+        // Push the retry far enough out that no timer-based retry can finish
+        // the write inside the bound; only the explicit sync can drain it.
+        client
+            .meta()
+            .fail_queue(item.id, item.attempts, Some(now_ms() + 60_000), "")
+            .unwrap();
+
+        let started = Instant::now();
+        client
+            .sync(provider, SyncOptions { restore_probe })
+            .unwrap();
+        wait_for("reconnect sync drained the queue", || {
+            client.queue_stats().unwrap().0 == 0
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reconnect sync (restore_probe={restore_probe}) took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            connector.bytes_of("a.txt").as_deref(),
+            Some(&b"payload"[..])
+        );
+        let events = sink.events();
+        assert!(events.iter().any(|event| event.kind == StatusKind::Syncing));
+        assert!(events
+            .iter()
+            .any(|event| event.kind == StatusKind::Progress));
+        assert!(events.iter().any(|event| event.kind == StatusKind::Idle));
+    }
+}
+
+/// A local write kick must keep honouring the stored retry backoff for older
+/// failed rows; only an explicit sync request releases them.
+#[test]
+fn local_write_kick_keeps_existing_queue_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = test_client(dir.path());
+    let provider = "p-backoff";
+    add_provider(&client, provider, "webdav");
+    let connector = MemoryConnector::new();
+    connector.fail_next(1);
+    client
+        .sync_engine()
+        .register_connector(provider, Arc::new(connector.clone()));
+
+    client.put(provider, "a.txt", b"first").unwrap();
+    wait_for("first failure recorded", || {
+        client
+            .meta()
+            .due_queue(i64::MAX, 10)
+            .unwrap()
+            .iter()
+            .any(|item| item.last_error.is_some())
+    });
+    let mut armed = client.meta().due_queue(i64::MAX, 10).unwrap();
+    let first = armed.remove(0);
+    let pinned_retry = now_ms() + 60_000;
+    client
+        .meta()
+        .fail_queue(first.id, first.attempts, Some(pinned_retry), "")
+        .unwrap();
+
+    client.put(provider, "b.txt", b"second").unwrap();
+    wait_for("second write flushed", || {
+        connector.bytes_of("b.txt").as_deref() == Some(&b"second"[..])
+    });
+    assert!(connector.bytes_of("a.txt").is_none());
+    let remaining = client.meta().due_queue(i64::MAX, 10).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].path, "a.txt");
+    assert_eq!(remaining[0].next_retry_at, Some(pinned_retry));
+}
+
+/// The worker must schedule its next wake-up for the earliest queued retry
+/// time, so automatic retries do not wait for the periodic tick.
+#[test]
+fn worker_wakes_at_earliest_retry_without_waiting_for_periodic_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta: Arc<dyn MetaStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let provider = "p-wake";
+    meta.upsert_provider(&ProviderConfig::new(
+        provider, "webdav", "Test", "test", None,
+    ))
+    .unwrap();
+    let connector = MemoryConnector::new();
+    let engine = Arc::new(SyncEngine::new(
+        meta.clone(),
+        Arc::new(MemoryCredStore::new()),
+        Arc::new(NullLogger),
+        Arc::new(FsBlobStore::new(&dir.path().join("blobs")).unwrap()),
+        Arc::new(StatusHub::new()),
+        SyncPolicy {
+            interval_ms: 60_000,
+            ..SyncPolicy::default()
+        },
+    ));
+    engine.register_connector(provider, Arc::new(connector.clone()));
+
+    // A single backed-off write: without the earliest-retry wake-up the worker
+    // would only wake for its 60 s periodic tick.
+    let content_ref = engine.write_blob(b"payload").unwrap();
+    let record = Record::new_local(provider, "a.txt", &content_ref, 7);
+    let client_id = meta.client_id().unwrap();
+    let item = QueueItem::new(provider, "a.txt", OP_PUT, Some(content_ref), &client_id);
+    let id = meta.upsert_record_and_enqueue(&record, &item).unwrap();
+    meta.fail_queue(id, 1, Some(now_ms() + 150), "simulated offline")
+        .unwrap();
+
+    let started = Instant::now();
+    engine.start();
+    wait_for("retry wake flushed the queue", || {
+        meta.queue_stats().unwrap().0 == 0
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "retry wake took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        connector.bytes_of("a.txt").as_deref(),
+        Some(&b"payload"[..])
+    );
 }
 
 #[test]
