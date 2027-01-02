@@ -62,7 +62,7 @@ jobs:
       - name: Clone KylinAgents release skills
         run: |
           rm -rf /tmp/kylinagents
-          git clone --depth 1 https://gitee.com/KylinLab/KylinAgents.git /tmp/kylinagents
+          python3 scripts/with_git_env.py git clone --depth 1 https://gitee.com/KylinLab/KylinAgents.git /tmp/kylinagents
 
       - name: Shape coverage gate (fail-closed)
         run: |
@@ -97,7 +97,7 @@ jobs:
       - name: Clone KylinAgents release skills
         run: |
           rm -rf /tmp/kylinagents
-          git clone --depth 1 https://gitee.com/KylinLab/KylinAgents.git /tmp/kylinagents
+          python3 scripts/with_git_env.py git clone --depth 1 https://gitee.com/KylinLab/KylinAgents.git /tmp/kylinagents
 
       - name: Verify skill-contract stamp and run mandatory audits
         run: |
