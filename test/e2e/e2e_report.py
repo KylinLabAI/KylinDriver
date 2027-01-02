@@ -100,6 +100,11 @@ def scratch(name: str) -> Path:
     return base
 
 
+# TODO-015: a reconnect sync is a reconnect signal and must drain the queued
+# offline write within roughly two seconds, independent of the retry backoff.
+RECONNECT_DRAIN_TIMEOUT = 2.0
+
+
 def wait_for(what: str, predicate, timeout: float = 20.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -475,16 +480,31 @@ def case_xe_13(ctx: Ctx, meta: dict) -> tuple[str, str]:
     provider = None
     try:
         provider = ctx.connect(client, server.url)
+        expect(client.subscribe(), KD_OK, "kd_status_subscribe")
         server.stop()
         expect(abi.put(client, provider, entry["path"], data), KD_OK, "offline put (queued)")
         code, pending, _oldest = abi.queue_stats(client)
         expect(code, KD_OK, "kd_queue_stats after offline put")
         if pending < meta["expect"]["min_pending"]:
             raise CaseFailure(f"offline put queued {pending} writes, expected >= 1")
+        # Deterministic ordering (TODO-015): wait until the worker has actually
+        # attempted the offline flush and failed, so the queue row is armed with
+        # a retry timestamp before the provider comes back.
+        wait_for(
+            "offline flush attempt (Error)",
+            lambda: any(
+                e2e_abi.STATUS_KINDS.get(int(event.kind)) == "error"
+                for event in client.events
+            ),
+        )
 
         server.start()
         expect(abi.sync(client, provider, restore_probe=True), KD_OK, "kd_sync after reconnect")
-        wait_for("queue drain", lambda: abi.queue_stats(client)[1] == 0)
+        wait_for(
+            "queue drain",
+            lambda: abi.queue_stats(client)[1] == 0,
+            timeout=RECONNECT_DRAIN_TIMEOUT,
+        )
         if server.bytes_of(entry["path"]) != data:
             raise CaseFailure("queued write never reached the provider")
         ctx.hashes[entry["path"]] = sha256(data)
@@ -689,11 +709,22 @@ def case_xe_17(ctx: Ctx, meta: dict) -> tuple[str, str]:
         if got != data:
             raise CaseFailure("offline read after restart did not return the synced bytes")
 
+        expect(second.subscribe(), KD_OK, "kd_status_subscribe (xe17)")
         expect(abi.put(second, provider, queued_path, queued), KD_OK, "offline put after restart")
         code, pending, _oldest = abi.queue_stats(second)
         expect(code, KD_OK, "kd_queue_stats after restart")
         if pending < 1:
             raise CaseFailure("offline put after restart did not queue")
+        # Deterministic ordering (TODO-015): wait until the worker has actually
+        # attempted the offline flush and failed, so the persisted queue row is
+        # armed with a retry timestamp before the provider comes back.
+        wait_for(
+            "offline flush attempt (Error)",
+            lambda: any(
+                e2e_abi.STATUS_KINDS.get(int(event.kind)) == "error"
+                for event in second.events
+            ),
+        )
         abi.client_free(second)
         clients.remove(second)
 
@@ -701,14 +732,13 @@ def case_xe_17(ctx: Ctx, meta: dict) -> tuple[str, str]:
         third = open_client("xe17-third")
         provider = ctx.connect(third, server.url)
         providers.append(provider)
-        # The offline put's first attempt failed, so the queue row waits for its
-        # retry window; keep pressing "sync now" until the worker drains it.
-        sync_until(
-            abi,
-            third,
-            provider,
+        # The reconnect sync is a reconnect signal: one request must drain the
+        # armed queue row within the bounded latency.
+        expect(abi.sync(third, provider), KD_OK, "kd_sync after restart")
+        wait_for(
             "queue drain after restart",
             lambda: abi.queue_stats(third)[1] == 0 and server.bytes_of(queued_path) == queued,
+            timeout=RECONNECT_DRAIN_TIMEOUT,
         )
 
         ctx.hashes[queued_path] = sha256(queued)

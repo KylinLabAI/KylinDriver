@@ -32,6 +32,15 @@ pub trait MetaStore: Send + Sync {
     ) -> Result<()>;
     fn queue_stats(&self) -> Result<(u32, Option<i64>)>;
 
+    /// Clear `next_retry_at` on every live queue row of `provider_id` so an
+    /// explicit reconnect sync can attempt them immediately. `attempts` is kept
+    /// so automatic retries still back off and stay capped.
+    fn clear_queue_backoff(&self, provider_id: &str) -> Result<()>;
+
+    /// Earliest scheduled retry time across live queue rows, or `None` when no
+    /// row is waiting on a retry timer.
+    fn earliest_retry_at(&self) -> Result<Option<i64>>;
+
     /// Drop every pending write row for `(provider_id, path)` — the local
     /// operations a sync pass has judged to lose (§6.4: a losing queued write
     /// must never be flushed after the decision; `flush_item`'s conditional
@@ -483,6 +492,30 @@ impl MetaStore for SqliteStore {
         })
     }
 
+    fn clear_queue_backoff(&self, provider_id: &str) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE queue_items
+                 SET next_retry_at = NULL
+                 WHERE provider_id = ?1 AND attempts <= 20 AND next_retry_at IS NOT NULL",
+                params![provider_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn earliest_retry_at(&self) -> Result<Option<i64>> {
+        self.with_conn(|conn| {
+            let earliest: Option<i64> = conn.query_row(
+                "SELECT MIN(next_retry_at) FROM queue_items
+                 WHERE attempts <= 20 AND next_retry_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(earliest)
+        })
+    }
+
     fn chunk_get(&self, pid: &str, path: &str) -> Result<Option<ChunkManifest>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -906,6 +939,35 @@ impl MetaStore for HostKvStore {
         Ok((count, oldest))
     }
 
+    fn clear_queue_backoff(&self, provider_id: &str) -> Result<()> {
+        for key in self.kv.list("q:")? {
+            if let Some(mut item) = self.get_json::<QueueItem>(&key)? {
+                if item.provider_id == provider_id
+                    && item.attempts <= 20
+                    && item.next_retry_at.is_some()
+                {
+                    item.next_retry_at = None;
+                    self.set_json(&key, &item)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn earliest_retry_at(&self) -> Result<Option<i64>> {
+        let mut earliest: Option<i64> = None;
+        for key in self.kv.list("q:")? {
+            if let Some(item) = self.get_json::<QueueItem>(&key)? {
+                if item.attempts <= 20 {
+                    if let Some(at) = item.next_retry_at {
+                        earliest = Some(earliest.map_or(at, |e| e.min(at)));
+                    }
+                }
+            }
+        }
+        Ok(earliest)
+    }
+
     fn chunk_get(&self, pid: &str, path: &str) -> Result<Option<ChunkManifest>> {
         self.get_json(&format!("chunk:{pid}:{path}"))
     }
@@ -1231,5 +1293,109 @@ mod tests {
         store.complete_queue(id).unwrap();
         assert!(store.due_queue(i64::MAX, 10).unwrap().is_empty());
         assert_eq!(store.queue_stats().unwrap().0, 0);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn sqlite_clear_queue_backoff_is_provider_scoped_and_tracks_earliest_retry() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        provider(&store, "p1");
+        provider(&store, "p2");
+        let cid = store.client_id().unwrap();
+        let a = store
+            .enqueue(QueueItem::new(
+                "p1",
+                "a.txt",
+                "put",
+                Some("b1".into()),
+                &cid,
+            ))
+            .unwrap();
+        let b = store
+            .enqueue(QueueItem::new(
+                "p1",
+                "b.txt",
+                "put",
+                Some("b2".into()),
+                &cid,
+            ))
+            .unwrap();
+        let c = store
+            .enqueue(QueueItem::new(
+                "p2",
+                "c.txt",
+                "put",
+                Some("b3".into()),
+                &cid,
+            ))
+            .unwrap();
+        store.fail_queue(a, 1, Some(500), "network").unwrap();
+        store.fail_queue(b, 1, Some(900), "network").unwrap();
+        store.fail_queue(c, 1, Some(300), "network").unwrap();
+        assert_eq!(store.earliest_retry_at().unwrap(), Some(300));
+
+        store.clear_queue_backoff("p1").unwrap();
+        // Only p1 is released; p2 stays armed and still drives the earliest retry.
+        assert_eq!(store.earliest_retry_at().unwrap(), Some(300));
+        let due: Vec<QueueItem> = store.due_queue(100, 10).unwrap();
+        assert_eq!(due.len(), 2);
+        assert!(due.iter().all(|i| i.provider_id == "p1"));
+        assert!(due.iter().all(|i| i.next_retry_at.is_none()));
+        assert!(due.iter().all(|i| i.attempts == 1));
+
+        store.clear_queue_backoff("p2").unwrap();
+        assert_eq!(store.earliest_retry_at().unwrap(), None);
+        assert_eq!(store.due_queue(100, 10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn hostkv_clear_queue_backoff_is_provider_scoped_and_tracks_earliest_retry() {
+        let store = HostKvStore::new(Arc::new(MemoryKv::new()));
+        provider(&store, "p1");
+        provider(&store, "p2");
+        let cid = store.client_id().unwrap();
+        let a = store
+            .enqueue(QueueItem::new(
+                "p1",
+                "a.txt",
+                "put",
+                Some("b1".into()),
+                &cid,
+            ))
+            .unwrap();
+        let b = store
+            .enqueue(QueueItem::new(
+                "p1",
+                "b.txt",
+                "put",
+                Some("b2".into()),
+                &cid,
+            ))
+            .unwrap();
+        let c = store
+            .enqueue(QueueItem::new(
+                "p2",
+                "c.txt",
+                "put",
+                Some("b3".into()),
+                &cid,
+            ))
+            .unwrap();
+        store.fail_queue(a, 1, Some(500), "network").unwrap();
+        store.fail_queue(b, 1, Some(900), "network").unwrap();
+        store.fail_queue(c, 1, Some(300), "network").unwrap();
+        assert_eq!(store.earliest_retry_at().unwrap(), Some(300));
+
+        store.clear_queue_backoff("p1").unwrap();
+        assert_eq!(store.earliest_retry_at().unwrap(), Some(300));
+        let due: Vec<QueueItem> = store.due_queue(100, 10).unwrap();
+        assert_eq!(due.len(), 2);
+        assert!(due.iter().all(|i| i.provider_id == "p1"));
+        assert!(due.iter().all(|i| i.next_retry_at.is_none()));
+        assert!(due.iter().all(|i| i.attempts == 1));
+
+        store.clear_queue_backoff("p2").unwrap();
+        assert_eq!(store.earliest_retry_at().unwrap(), None);
+        assert_eq!(store.due_queue(100, 10).unwrap().len(), 3);
     }
 }
