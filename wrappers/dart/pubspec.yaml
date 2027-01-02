@@ -3,7 +3,7 @@ description: >-
   Thin Dart/Flutter binding over the libkylindriver C ABI: a StorageClient
   facade plus the two copy-paste UI components, the pickProvider() storage
   chooser and the StorageStatusCard sync indicator.
-version: 0.1.1
+version: 0.1.2
 repository: https://gitee.com/KylinLab/KylinDriver
 
 environment:

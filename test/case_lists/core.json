@@ -101,8 +101,8 @@
       {
         "id": "XE-01",
         "title": "ABI identity and version",
-        "steps": "load the packaged library; kd_version == 0x00000101; every exported symbol resolves; each documented result code maps to a non-empty text",
-        "expect": { "abi_version": 257 }
+        "steps": "load the packaged library; kd_version == 0x00000102; every exported symbol resolves; each documented result code maps to a non-empty text",
+        "expect": { "abi_version": 258 }
       },
       {
         "id": "XE-02",

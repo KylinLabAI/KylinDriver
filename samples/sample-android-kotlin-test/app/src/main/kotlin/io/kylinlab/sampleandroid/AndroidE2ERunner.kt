@@ -18,9 +18,9 @@ import java.io.File
 object AndroidE2ERunner {
     private const val PLATFORM = "android-arm64"
     private const val LANGUAGE = "kotlin"
-    private const val WRAPPER_VERSION = "0.1.1"
-    private const val CORE_VERSION = "0.1.1"
-    private const val EXPECTED_ABI = 0x00000101
+    private const val WRAPPER_VERSION = "0.1.2"
+    private const val CORE_VERSION = "0.1.2"
+    private const val EXPECTED_ABI = 0x00000102
 
     private val OP_IDS = listOf(
         "XLANG-PUT-1", "XLANG-PUT-2", "XLANG-PUT-3", "XLANG-GET-1", "XLANG-GET-2",

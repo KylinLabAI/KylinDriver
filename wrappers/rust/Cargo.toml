@@ -1,6 +1,6 @@
 [package]
 name = "kylindriver-sys"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Thin Rust declarations over the KylinDriver C ABI (24 core symbols)"
 license = "MIT"

@@ -675,7 +675,7 @@ mod tests {
 
     #[test]
     fn version_is_packed() {
-        assert_eq!(kd_version(), 0x0000_0101);
+        assert_eq!(kd_version(), 0x0000_0102);
     }
 
     #[test]

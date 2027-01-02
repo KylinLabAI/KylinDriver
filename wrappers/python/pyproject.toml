@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kylindriver"
-version = "0.1.1"
+version = "0.1.2"
 description = "Python ctypes binding for the KylinDriver BYOS client storage SDK"
 readme = "README.md"
 requires-python = ">=3.11"
